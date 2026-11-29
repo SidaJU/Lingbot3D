@@ -21,7 +21,7 @@ class MotionAwareTemporalEncoder(nn.Module):
             x = x + torch.stack(feats).mean(0)
         x = x.reshape(b,t*k,d).transpose(1,2)
         x = F.avg_pool1d(x, kernel_size=max(1,k), stride=max(1,k)).transpose(1,2)
-        x = x.unsqueeze(1).expand(b,t,k,d).reshape(b*t,k,d)
+        x = x.unsqueeze(2).expand(b,t,k,d).reshape(b*t,k,d)
         for block in self.layers: x = block(x)
         return self.norm(x).reshape(b,t,k,d)
 

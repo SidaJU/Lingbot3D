@@ -202,6 +202,11 @@ class MyTrainingArguments(TrainingArguments):
     # training parser makes the YAML switches explicit and argparse-safe.
     enable_gaussian_3d: bool = field(default=False, metadata={"help": "Enable Gaussian 3D supervision."})
     gaussian_num_tokens: int = field(default=256, metadata={"help": "Number of Gaussian prefix tokens."})
+    gaussian_world_model: bool = field(default=False, metadata={"help": "Enable GaussianDream temporal future prefix."})
+    gaussian_mta_heads: int = field(default=8, metadata={"help": "MTA attention heads."})
+    gaussian_mta_layers: int = field(default=2, metadata={"help": "MTA layers."})
+    gaussian_future_depth_loss_weight: float = field(default=0.05, metadata={"help": "Future Gaussian depth auxiliary weight."})
+    gaussian_flow_loss_weight: float = field(default=0.0, metadata={"help": "Gaussian flow supervision weight."})
     gaussian_output_grid_size: int = field(default=256, metadata={"help": "Static Gaussian output grid side."})
     gaussian_adapter_dim: int = field(default=512, metadata={"help": "Gaussian adapter width."})
     gaussian_adapter_heads: int = field(default=8, metadata={"help": "Gaussian adapter attention heads."})
@@ -975,12 +980,14 @@ def main():
                 # even when depth/video teachers are disabled.
                 pil_images = micro_batch.pop('pil_images', None)
                 render_target_images = pil_images
+                future_pil_images = micro_batch.pop('future_pil_images', None)
+                gaussian_flow_targets = micro_batch.pop('gaussian_flow_targets', None)
                 gaussian_depth_targets = micro_batch.pop('gaussian_depth_targets', None)
                 # [SIDA--]
                 if use_depth_align:
                     with torch.no_grad():
                         depth_start_time = time.time()
-                        future_pil_images = micro_batch.pop('future_pil_images', None) if (use_future_depth or use_future_video) else None
+                        future_pil_images = future_pil_images if future_pil_images is not None else (micro_batch.pop('future_pil_images', None) if (use_future_depth or use_future_video) else None)
                         with torch.autocast("cuda", dtype=torch.bfloat16):
                             depth_targets, cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), pil_images)
                             if use_future_depth:
@@ -1016,6 +1023,8 @@ def main():
                         future_video_current_patch=future_video_current_dino,
                         render_target_images=render_target_images,
                         gaussian_depth_targets=gaussian_depth_targets,
+                        future_gaussian_rgb_images=future_pil_images,
+                        gaussian_flow_targets=gaussian_flow_targets,
                     )
                     if len(model_outputs) == 6:
                         loss, vla_loss, depth_loss, seq_wise_loss, loss_log, depth_preds = model_outputs

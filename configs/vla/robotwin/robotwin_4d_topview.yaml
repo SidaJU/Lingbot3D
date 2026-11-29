@@ -150,6 +150,11 @@ train:
   # Static high-resolution ablation: one frame, one top view, 32x32 prefix.
   # This does not enable temporal/world-model branches.
   gaussian_num_tokens: 1024
+  gaussian_world_model: true
+  gaussian_mta_heads: 8
+  gaussian_mta_layers: 2
+  gaussian_future_depth_loss_weight: 0.05
+  gaussian_flow_loss_weight: 0.0
   gaussian_vggt_output_grid: 32
   gaussian_output_grid_size: 256
   gaussian_adapter_dim: 512

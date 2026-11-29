@@ -96,6 +96,11 @@ class LingbotVLAConfig(PretrainedConfig):
         # [SIDA++] add by SidaZhu for the optional Gaussian 3D prefix branch
         enable_gaussian_3d: bool = False,
         gaussian_num_tokens: int = 256,
+        gaussian_world_model: bool = False,
+        gaussian_mta_heads: int = 8,
+        gaussian_mta_layers: int = 2,
+        gaussian_future_depth_loss_weight: float = 0.05,
+        gaussian_flow_loss_weight: float = 0.0,
         gaussian_output_grid_size: int = 256,
         gaussian_adapter_dim: int = 512,
         gaussian_adapter_heads: int = 8,
@@ -160,6 +165,11 @@ class LingbotVLAConfig(PretrainedConfig):
         # [SIDA++] add by SidaZhu for Gaussian 3D configuration
         self.enable_gaussian_3d = enable_gaussian_3d
         self.gaussian_num_tokens = gaussian_num_tokens
+        self.gaussian_world_model = gaussian_world_model
+        self.gaussian_mta_heads = gaussian_mta_heads
+        self.gaussian_mta_layers = gaussian_mta_layers
+        self.gaussian_future_depth_loss_weight = gaussian_future_depth_loss_weight
+        self.gaussian_flow_loss_weight = gaussian_flow_loss_weight
         self.gaussian_output_grid_size = gaussian_output_grid_size
         self.gaussian_adapter_dim = gaussian_adapter_dim
         self.gaussian_adapter_heads = gaussian_adapter_heads

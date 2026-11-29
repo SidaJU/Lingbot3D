@@ -53,6 +53,7 @@ from lingbotvla.models.vla.geometry import (
     compute_rgb_render_loss,
     VGGTFeatureEncoder,
 )
+from lingbotvla.models.vla.geometry.temporal_mta import MotionAwareTemporalEncoder, flow_supervision_loss
 
 try:
     from dinov3.hub.backbones import dinov3_vitb16
@@ -515,6 +516,7 @@ class FlowMatchingV2(FlowMatchingV1):
 
         # [SIDA++] add by SidaZhu for the single-step Gaussian 3D prefix adapter
         self.enable_gaussian_3d = bool(getattr(self.config, "enable_gaussian_3d", False))
+        self.gaussian_world_model = bool(getattr(self.config, "gaussian_world_model", False))
         self.gaussian_num_tokens = int(getattr(self.config, "gaussian_num_tokens", 256))
         if self.enable_gaussian_3d:
             vlm_hidden_size = int(self.qwenvl_with_expert.qwenvl.config.text_config.hidden_size)
@@ -565,6 +567,18 @@ class FlowMatchingV2(FlowMatchingV1):
             # lazily on first forward: model construction may happen under the
             # meta device, which cannot be moved to CUDA afterwards.
             self._gaussian_lpips_holder = []
+            if self.gaussian_world_model:
+                self.gaussian_mta = MotionAwareTemporalEncoder(
+                    dim=vlm_hidden_size,
+                    num_heads=int(getattr(self.config, "gaussian_mta_heads", 8)),
+                    num_layers=int(getattr(self.config, "gaussian_mta_layers", 2)),
+                )
+                self.gaussian_future_depth_head = nn.Linear(vlm_hidden_size, 1)
+                self.gaussian_future_flow_head = nn.Linear(vlm_hidden_size, 2)
+            else:
+                self.gaussian_mta = None
+                self.gaussian_future_depth_head = None
+                self.gaussian_future_flow_head = None
         else:
             self.gaussian_vggt = None
             self.gaussian_3d_adapter = None
@@ -616,6 +630,7 @@ class FlowMatchingV2(FlowMatchingV1):
         lang_masks,
         image_grid_thw=None,
         gaussian_rgb_images=None,
+        future_gaussian_rgb_images=None,
     ):
         if image_grid_thw is None:
             raise ValueError("LingbotVlaV2Policy requires image_grid_thw from the Qwen3-VL image processor.")
@@ -713,6 +728,27 @@ class FlowMatchingV2(FlowMatchingV1):
                 self._gaussian_vggt_depth = None
                 self._gaussian_vggt_depth_conf = None
             gaussian_3d_tokens = self.gaussian_3d_adapter(vggt_features).to(dtype=embed_dtype)
+        gaussian_future_tokens = None
+        if self.gaussian_world_model and future_gaussian_rgb_images is not None:
+            if future_gaussian_rgb_images.ndim == 6:
+                future_input = future_gaussian_rgb_images[:, 0]
+            elif future_gaussian_rgb_images.ndim == 5:
+                future_input = future_gaussian_rgb_images
+            else:
+                raise ValueError(
+                    "future_gaussian_rgb_images must be [B,T,V,C,H,W] or [B,V,C,H,W], "
+                    f"got {tuple(future_gaussian_rgb_images.shape)}"
+                )
+            future_features = self.gaussian_vggt(future_input)
+            future_tokens = self.gaussian_3d_adapter(future_features).to(dtype=embed_dtype)
+            temporal = torch.stack([gaussian_3d_tokens, future_tokens], dim=1)
+            temporal = self.gaussian_mta(temporal)
+            gaussian_3d_tokens = temporal[:, 0]
+            gaussian_future_tokens = temporal[:, 1]
+            self._gaussian_future_token_count = gaussian_future_tokens.shape[1]
+        else:
+            self._gaussian_future_token_count = 0
+        self._gaussian_future_tokens = gaussian_future_tokens
         # [SIDA--]
 
         if (self.use_depth_align or self.enable_gaussian_3d) and self.align_type == "query":
@@ -851,6 +887,23 @@ class FlowMatchingV2(FlowMatchingV1):
                 else:
                     raise ValueError(f"Unsupported prefix query segment: {segment_name}")
 
+            if gaussian_future_tokens is not None:
+                self._gaussian_future_prefix_start = sum(x.shape[1] for x in parts)
+                future_pad_masks = torch.ones(
+                    bsize, gaussian_future_tokens.shape[1], device=device, dtype=lang_masks.dtype
+                )
+                future_ids = torch.full(
+                    (bsize, gaussian_future_tokens.shape[1]),
+                    cfg.text_config.eos_token_id,
+                    dtype=torch.long,
+                    device=device,
+                )
+                parts.append(gaussian_future_tokens)
+                masks.append(future_pad_masks)
+                input_ids.append(future_ids)
+                visual_masks.append(torch.zeros_like(future_pad_masks))
+            else:
+                self._gaussian_future_prefix_start = None
             embs = torch.cat(parts, dim=1)
             pad_masks = torch.cat(masks, dim=1)
             prefix_input_ids = torch.cat(input_ids, dim=1)
@@ -1379,6 +1432,8 @@ class FlowMatchingV2(FlowMatchingV1):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        future_gaussian_rgb_images=None,
+        gaussian_flow_targets=None,
     ) -> Tensor:
         dtype = state.dtype
         device = state.device
@@ -1405,6 +1460,7 @@ class FlowMatchingV2(FlowMatchingV1):
             lang_masks,
             image_grid_thw=image_grid_thw,
             gaussian_rgb_images=render_target_images,
+            future_gaussian_rgb_images=future_gaussian_rgb_images,
         )
         time_embs, suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(
             state, x_t, time
@@ -1449,6 +1505,38 @@ class FlowMatchingV2(FlowMatchingV1):
             gaussian_depth_targets=gaussian_depth_targets,
         )
         align_metrics = dict(gaussian_render_metrics)
+        loss_future_gaussian_depth = outputs_embeds.new_zeros(())
+        loss_gaussian_flow = outputs_embeds.new_zeros(())
+        future_start = getattr(self, "_gaussian_future_prefix_start", None)
+        future_count = int(getattr(self, "_gaussian_future_token_count", 0))
+        if self.gaussian_world_model and future_start is not None and future_count > 0:
+            future_hidden = outputs_embeds[:, future_start:future_start + future_count]
+            grid = int(round(future_count ** 0.5))
+            if grid * grid != future_count:
+                raise ValueError(f"Future Gaussian token count must be a square, got {future_count}")
+            future_depth_pred = self.gaussian_future_depth_head(future_hidden).transpose(1, 2).reshape(
+                outputs_embeds.shape[0], 1, grid, grid
+            )
+            future_flow_pred = self.gaussian_future_flow_head(future_hidden).reshape(
+                outputs_embeds.shape[0], grid, grid, 2
+            )
+            if future_depth_targets is not None:
+                target = future_depth_targets[:, 0] if future_depth_targets.ndim == 5 else future_depth_targets
+                if target.ndim == 4 and target.shape[1] != 1:
+                    target = target[:, 0:1]
+                if target.ndim == 3:
+                    target = target.unsqueeze(1)
+                target = F.interpolate(target.float().to(future_depth_pred.device), size=(grid, grid), mode="bilinear", align_corners=False)
+                loss_future_gaussian_depth = F.smooth_l1_loss(future_depth_pred.float(), target.float())
+                align_metrics["gaussian_future_depth_loss"] = loss_future_gaussian_depth.detach()
+            if gaussian_flow_targets is not None:
+                flow_target = gaussian_flow_targets[:, 0] if gaussian_flow_targets.ndim == 5 else gaussian_flow_targets
+                flow_target = F.interpolate(
+                    flow_target.permute(0, 3, 1, 2).float().to(future_flow_pred.device),
+                    size=(grid, grid), mode="bilinear", align_corners=False,
+                ).permute(0, 2, 3, 1)
+                loss_gaussian_flow = flow_supervision_loss(future_flow_pred, flow_target)
+                align_metrics["gaussian_flow_loss"] = loss_gaussian_flow.detach()
         if self.use_depth_align:
             loss_depth, loss_future_depth, depth_preds, future_depth_preds = self.depth_emb_forward(outputs_embeds, depth_targets, img_masks,future_depth_targets,)
             loss_depth = loss_depth * self.config.align_params["depth_loss_weight"]
@@ -1886,6 +1974,8 @@ class LingbotVlaV2Policy(PreTrainedModel):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        future_gaussian_rgb_images=None,
+        gaussian_flow_targets=None,
         **kwargs
     ) -> tuple[Tensor, dict[str, Tensor]]:
         loss_dict = {}
@@ -1948,11 +2038,15 @@ class LingbotVlaV2Policy(PreTrainedModel):
             + loss_future_depth
             + loss_future_video
             + loss_gaussian
+            + float(getattr(self.config, "gaussian_future_depth_loss_weight", 0.05)) * loss_future_gaussian_depth
+            + float(getattr(self.config, "gaussian_flow_loss_weight", 0.0)) * loss_gaussian_flow
             + seq_wise_loss
             + router_z_loss
         )
         loss_dict["router_z_loss"] = router_z_loss.detach() if torch.is_tensor(router_z_loss) else router_z_loss
         loss_dict["gaussian_render_loss"] = loss_gaussian.detach()
+        loss_dict["gaussian_future_depth_loss"] = loss_future_gaussian_depth.detach()
+        loss_dict["gaussian_flow_loss"] = loss_gaussian_flow.detach()
         if moe_metrics:
             loss_dict.update(moe_metrics)
         return total_loss, loss_vla, loss_depth, loss_future_depth, loss_future_video, seq_wise_loss, loss_dict, depth_preds, future_depth_preds, future_video_preds, current_video_preds

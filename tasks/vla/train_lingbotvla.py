@@ -1,5 +1,4 @@
 import json
-from lingbotvla.models.vla.geometry.temporal_mta import estimate_rgb_flow
 import os
 import re
 import time
@@ -207,7 +206,14 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_mta_heads: int = field(default=8, metadata={"help": "MTA attention heads."})
     gaussian_mta_layers: int = field(default=2, metadata={"help": "MTA layers."})
     gaussian_future_depth_loss_weight: float = field(default=0.05, metadata={"help": "Future Gaussian depth auxiliary weight."})
-    gaussian_flow_loss_weight: float = field(default=0.0, metadata={"help": "Gaussian flow supervision weight."})
+    gaussian_flow_loss_weight: float = field(default=0.0, metadata={"help": "Gaussian 3D scene-flow supervision weight."})
+    gaussian_future_prediction_horizon: int = field(default=1, metadata={"help": "Number of future rollout horizons."})
+    gaussian_use_velocity_future_gaussians: bool = field(default=True, metadata={"help": "Use GaussianDream velocity rollout."})
+    gaussian_velocity_world_model_scale: float = field(default=2.0, metadata={"help": "Velocity field scale."})
+    gaussian_use_future_depth_aux: bool = field(default=True, metadata={"help": "Enable future depth auxiliary head."})
+    gaussian_future_depth_aux_downsample: int = field(default=2, metadata={"help": "Future depth auxiliary downsample."})
+    gaussian_future_render_loss_weight: float = field(default=0.1, metadata={"help": "Future rendered-frame loss weight."})
+    gaussian_future_horizon_loss_decay: float = field(default=1.0, metadata={"help": "Future horizon loss decay."})
     gaussian_output_grid_size: int = field(default=256, metadata={"help": "Static Gaussian output grid side."})
     gaussian_adapter_dim: int = field(default=512, metadata={"help": "Gaussian adapter width."})
     gaussian_adapter_heads: int = field(default=8, metadata={"help": "Gaussian adapter attention heads."})
@@ -985,12 +991,7 @@ def main():
                 gaussian_flow_targets = micro_batch.pop('gaussian_flow_targets', None)
                 if gaussian_flow_targets is None:
                     gaussian_flow_targets = micro_batch.pop('future_flow_3d', None)
-                micro_batch.pop('future_flow_valid_mask', None)
-                if gaussian_flow_targets is None and future_pil_images is not None and float(getattr(args.train, 'gaussian_flow_loss_weight', 0.0)) > 0:
-                    try:
-                        gaussian_flow_targets = estimate_rgb_flow(render_target_images, future_pil_images)
-                    except Exception as exc:
-                        logger.warning('Gaussian flow target generation failed: %s', exc)
+                gaussian_flow_valid_mask = micro_batch.pop('future_flow_valid_mask', None)
                 gaussian_depth_targets = micro_batch.pop('gaussian_depth_targets', None)
                 # [SIDA--]
                 if use_depth_align:
@@ -1034,6 +1035,7 @@ def main():
                         gaussian_depth_targets=gaussian_depth_targets,
                         future_gaussian_rgb_images=future_pil_images,
                         gaussian_flow_targets=gaussian_flow_targets,
+                        gaussian_flow_valid_mask=gaussian_flow_valid_mask,
                     )
                     if len(model_outputs) == 6:
                         loss, vla_loss, depth_loss, seq_wise_loss, loss_log, depth_preds = model_outputs

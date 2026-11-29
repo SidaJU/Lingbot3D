@@ -101,6 +101,13 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_mta_layers: int = 2,
         gaussian_future_depth_loss_weight: float = 0.05,
         gaussian_flow_loss_weight: float = 0.0,
+        gaussian_future_prediction_horizon: int = 1,
+        gaussian_use_velocity_future_gaussians: bool = True,
+        gaussian_velocity_world_model_scale: float = 2.0,
+        gaussian_use_future_depth_aux: bool = True,
+        gaussian_future_depth_aux_downsample: int = 2,
+        gaussian_future_render_loss_weight: float = 0.1,
+        gaussian_future_horizon_loss_decay: float = 1.0,
         gaussian_output_grid_size: int = 256,
         gaussian_adapter_dim: int = 512,
         gaussian_adapter_heads: int = 8,
@@ -170,6 +177,13 @@ class LingbotVLAConfig(PretrainedConfig):
         self.gaussian_mta_layers = gaussian_mta_layers
         self.gaussian_future_depth_loss_weight = gaussian_future_depth_loss_weight
         self.gaussian_flow_loss_weight = gaussian_flow_loss_weight
+        self.gaussian_future_prediction_horizon = gaussian_future_prediction_horizon
+        self.gaussian_use_velocity_future_gaussians = gaussian_use_velocity_future_gaussians
+        self.gaussian_velocity_world_model_scale = gaussian_velocity_world_model_scale
+        self.gaussian_use_future_depth_aux = gaussian_use_future_depth_aux
+        self.gaussian_future_depth_aux_downsample = gaussian_future_depth_aux_downsample
+        self.gaussian_future_render_loss_weight = gaussian_future_render_loss_weight
+        self.gaussian_future_horizon_loss_decay = gaussian_future_horizon_loss_decay
         self.gaussian_output_grid_size = gaussian_output_grid_size
         self.gaussian_adapter_dim = gaussian_adapter_dim
         self.gaussian_adapter_heads = gaussian_adapter_heads

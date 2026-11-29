@@ -155,7 +155,14 @@ train:
   gaussian_mta_heads: 8
   gaussian_mta_layers: 3
   gaussian_future_depth_loss_weight: 0.05
-  gaussian_flow_loss_weight: 0.05
+  gaussian_flow_loss_weight: 15.0
+  gaussian_future_prediction_horizon: 1
+  gaussian_use_velocity_future_gaussians: true
+  gaussian_velocity_world_model_scale: 2.0
+  gaussian_use_future_depth_aux: true
+  gaussian_future_depth_aux_downsample: 2
+  gaussian_future_render_loss_weight: 0.1
+  gaussian_future_horizon_loss_decay: 1.0
   gaussian_vggt_output_grid: 32
   gaussian_output_grid_size: 256
   gaussian_adapter_dim: 512

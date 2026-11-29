@@ -1,7 +1,7 @@
-"""Official GaussianDream static decoder replicated for LingBot 3D prefix.
+"""GaussianDream decoder replicated for the LingBot 3D/world-model prefix.
 
-Future Gaussian / velocity branches are intentionally omitted. Everything in
-the static reconstruction path follows the official PyTorch implementation:
+The static path follows the official PyTorch implementation. The optional
+future path adds the official velocity Gaussian and future-depth heads:
 ConvTranspose upsample blocks, DPT-style feature fusion, GeometryHead,
 AppearanceHead with RGB fusion, SH masking and Gaussian parameter conversion.
 """
@@ -33,6 +33,10 @@ class GaussianParameters:
     opacities: Tensor
     sh: Tensor
     depth_map: Tensor | None = None
+    raw_delta_xyz: Tensor | None = None
+    nu_xyz: Tensor | None = None
+    velocity_reg: Tensor | None = None
+    future_depth_aux: Tensor | None = None
 
 
 def _reset_child_parameters(module: nn.Module) -> None:
@@ -261,6 +265,59 @@ class StaticGaussianHead(nn.Module):
         return result
 
 
+class FutureDepthHead(nn.Module):
+    def __init__(self, future_prediction_horizon: int, downsample_factor: int = 2, model_dim: int = 128):
+        super().__init__()
+        self.downsample_factor = max(1, int(downsample_factor))
+        self.model_dim = int(model_dim)
+        self.horizon_proj = nn.Embedding(max(1, int(future_prediction_horizon)), self.model_dim)
+        self.input_proj = nn.Sequential(nn.Conv2d(128, self.model_dim, 3, padding=1), nn.GroupNorm(min(32, self.model_dim), self.model_dim), nn.GELU())
+        self.refine_block = nn.Sequential(nn.Conv2d(self.model_dim, self.model_dim, 3, padding=1), nn.GroupNorm(min(32, self.model_dim), self.model_dim), nn.GELU(), nn.Conv2d(self.model_dim, self.model_dim, 3, padding=1), nn.GroupNorm(min(32, self.model_dim), self.model_dim), nn.GELU())
+        self.scale_proj = nn.Linear(self.model_dim, self.model_dim)
+        self.shift_proj = nn.Linear(self.model_dim, self.model_dim)
+        self.depth_head = nn.Sequential(nn.Conv2d(self.model_dim, self.model_dim, 3, padding=1), nn.GroupNorm(min(32, self.model_dim), self.model_dim), nn.GELU(), nn.Conv2d(self.model_dim, 1, 3, padding=1))
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.xavier_uniform_(m.weight, gain=0.01)
+                if m.bias is not None: nn.init.zeros_(m.bias)
+        nn.init.zeros_(self.scale_proj.weight); nn.init.zeros_(self.scale_proj.bias)
+        nn.init.zeros_(self.shift_proj.weight); nn.init.zeros_(self.shift_proj.bias)
+    def forward(self, shared_features: Tensor, horizon_idx: int = 0) -> Tensor:
+        b = shared_features.shape[0]
+        feat = self.input_proj(shared_features)
+        idx = max(0, min(int(horizon_idx), self.horizon_proj.num_embeddings - 1))
+        ids = torch.full((b,), idx, device=shared_features.device, dtype=torch.long)
+        emb = self.horizon_proj(ids)
+        scale = self.scale_proj(emb).view(b, self.model_dim, 1, 1)
+        shift = self.shift_proj(emb).view(b, self.model_dim, 1, 1)
+        feat = feat + self.refine_block(feat) * (1.0 + scale) + shift
+        logits = self.depth_head(feat)
+        if self.downsample_factor > 1: logits = F.avg_pool2d(logits, self.downsample_factor, self.downsample_factor)
+        return 8.0 * torch.sigmoid(logits)
+
+
+class VelocityGaussianHead(nn.Module):
+    def __init__(self, future_prediction_horizon: int, model_dim: int = 128, velocity_scale: float = 2.0):
+        super().__init__()
+        self.model_dim = int(model_dim)
+        self.velocity_scale = float(velocity_scale)
+        self.horizon_proj = nn.Embedding(max(1, int(future_prediction_horizon)), self.model_dim)
+        self.input_proj = nn.Sequential(nn.Conv2d(128, self.model_dim, 3, padding=1), nn.GroupNorm(min(32, self.model_dim), self.model_dim), nn.GELU())
+        self.res_block = nn.Sequential(nn.Conv2d(self.model_dim, self.model_dim, 3, padding=1), nn.GroupNorm(min(32, self.model_dim), self.model_dim), nn.GELU(), nn.Conv2d(self.model_dim, self.model_dim, 3, padding=1), nn.GroupNorm(min(32, self.model_dim), self.model_dim))
+        self.velocity_head = nn.Sequential(nn.Conv2d(self.model_dim, self.model_dim, 3, padding=1), nn.GroupNorm(min(32, self.model_dim), self.model_dim), nn.GELU(), nn.Conv2d(self.model_dim, 3, 1))
+        nn.init.xavier_uniform_(self.velocity_head[-1].weight, gain=0.01)
+        nn.init.zeros_(self.velocity_head[-1].bias)
+    def forward(self, shared_features: Tensor, horizon_idx: int) -> dict[str, Tensor]:
+        b = shared_features.shape[0]
+        feat = self.input_proj(shared_features)
+        idx = max(0, min(int(horizon_idx), self.horizon_proj.num_embeddings - 1))
+        ids = torch.full((b,), idx, device=shared_features.device, dtype=torch.long)
+        feat = feat + self.horizon_proj(ids).view(b, self.model_dim, 1, 1)
+        feat = feat + self.res_block(feat)
+        nu = torch.tanh(self.velocity_head(feat)) * self.velocity_scale
+        return {'nu_xyz_map': nu, 'velocity_reg': nu.float().pow(2).mean(), 'velocity_abs_mean': nu.float().abs().mean(), 'velocity_max': nu.float().abs().max()}
+
+
 class GaussianParameterDecoder(nn.Module):
     """LingBot adapter around the official GaussianDream static decoder.
 
@@ -279,6 +336,11 @@ class GaussianParameterDecoder(nn.Module):
         use_image_fusion: bool = True,
         image_fusion_alpha: float = 1.0,
         stop_grad_geometry_for_appearance: bool = True,
+        future_prediction_horizon: int = 1,
+        use_velocity_future_gaussians: bool = False,
+        velocity_world_model_scale: float = 2.0,
+        use_future_depth_aux: bool = False,
+        future_depth_aux_downsample: int = 2,
     ) -> None:
         super().__init__()
         self.input_num_tokens = int(input_num_tokens)
@@ -292,6 +354,11 @@ class GaussianParameterDecoder(nn.Module):
 
         self.input_grid_size = input_grid_size
         self.token_dim = int(token_dim)
+        self.future_prediction_horizon = max(1, int(future_prediction_horizon))
+        self.use_velocity_future_gaussians = bool(use_velocity_future_gaussians)
+        self.velocity_world_model_scale = float(velocity_world_model_scale)
+        self.use_future_depth_aux = bool(use_future_depth_aux)
+        self.future_depth_aux_downsample = max(1, int(future_depth_aux_downsample))
         self.norm = nn.LayerNorm(hidden_dim)
         # LingBot-only 2560 -> 2048 interface from the architecture plan.
         self.input_proj = nn.Conv2d(hidden_dim, self.token_dim, kernel_size=1)
@@ -303,6 +370,8 @@ class GaussianParameterDecoder(nn.Module):
             image_fusion_alpha=float(image_fusion_alpha),
             stop_grad_geometry_for_appearance=bool(stop_grad_geometry_for_appearance),
         )
+        self.future_depth_head = FutureDepthHead(self.future_prediction_horizon, self.future_depth_aux_downsample) if self.use_future_depth_aux else None
+        self.velocity_head = VelocityGaussianHead(self.future_prediction_horizon, velocity_scale=self.velocity_world_model_scale) if self.use_velocity_future_gaussians else None
 
     def reset_parameters(self) -> None:
         """Restore construction-time init (LingBot input projection + official decoder)."""
@@ -351,6 +420,7 @@ class GaussianParameterDecoder(nn.Module):
                 fusion_images = fusion_images / 255.0
 
         shared_features = self.shared_backbone(token_grid)
+        self._last_shared_features = shared_features
         decoder_output = self.static_head(shared_features, images=fusion_images)
         raw = decoder_output["gaussian_params"]
         rot_raw, scale_raw, opa_raw, sh_raw = raw.split([4, 3, 1, 9], dim=1)
@@ -416,4 +486,32 @@ class GaussianParameterDecoder(nn.Module):
             sh=sh,
             depth_map=depth_map.unsqueeze(1),
         )
+
+    def _shared_features_from_tokens(self, tokens: Tensor) -> Tensor:
+        dtype = self.norm.weight.dtype
+        if tokens.ndim != 3: raise ValueError(f"expected [B,N,D], got {tuple(tokens.shape)}")
+        n = tokens.shape[1]; g = int(math.isqrt(n))
+        if g * g != n: raise ValueError(f"token count {n} is not square")
+        grid = self.norm(tokens.to(dtype=dtype)).transpose(1, 2).reshape(tokens.shape[0], tokens.shape[2], g, g)
+        if g != 32: grid = F.interpolate(grid, size=(32, 32), mode='bilinear', align_corners=False)
+        return self.shared_backbone(self.input_proj(grid))
+
+    def predict_future_depth_aux(self, tokens: Tensor, horizon_idx: int = 0) -> Tensor | None:
+        if self.future_depth_head is None: return None
+        return self.future_depth_head(self._shared_features_from_tokens(tokens), horizon_idx=horizon_idx)
+
+    def decode_future_from_static(self, tokens: Tensor, static_params: GaussianParameters, horizon_idx: int = 0, velocity_time_factor: float | None = None, base_depth: Tensor | None = None) -> GaussianParameters:
+        if self.velocity_head is None: raise RuntimeError('use_velocity_future_gaussians is disabled')
+        motion = self.velocity_head(self._shared_features_from_tokens(tokens), horizon_idx=horizon_idx)
+        nu_map = motion['nu_xyz_map'].to(dtype=static_params.means.dtype)
+        b, _, h, w = nu_map.shape; n = static_params.means.shape[1]
+        if h * w != n: raise ValueError(f'velocity grid {h}x{w} does not match Gaussian count {n}')
+        nu = nu_map.permute(0, 2, 3, 1).reshape(b, n, 3)
+        factor = float(horizon_idx + 1 if velocity_time_factor is None else velocity_time_factor)
+        delta = torch.nan_to_num(nu * factor)
+        means = torch.clamp(torch.nan_to_num(static_params.means + delta), -100.0, 100.0)
+        depth = means[..., 2].reshape(b, 1, h, w).clamp(0.0, 8.0)
+        aux = self.future_depth_head(self._shared_features_from_tokens(tokens), horizon_idx=horizon_idx) if self.future_depth_head is not None else None
+        return GaussianParameters(means=means, scales=static_params.scales, rotations=static_params.rotations, colors=static_params.colors, opacities=static_params.opacities, sh=static_params.sh, depth_map=depth, raw_delta_xyz=delta, nu_xyz=nu, velocity_reg=motion['velocity_reg'], future_depth_aux=aux)
+
 # [SIDA--]

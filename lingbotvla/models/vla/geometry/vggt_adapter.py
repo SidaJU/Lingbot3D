@@ -138,6 +138,12 @@ class VGGTFeatureEncoder(nn.Module):
         self.image_size = int(image_size)
         self.output_grid = int(output_grid)
         self.feature_dim = int(feature_dim)
+        self.mta_layer_pairs = [(2 * idx, 2 * idx + 1) for idx in range(12)]
+        self.mta_layer_keys = tuple(pair[1] for pair in self.mta_layer_pairs)
+        self.mta_layer_pool = nn.AdaptiveAvgPool2d((32, 32))
+        self.mta_pair_input_projs = nn.ModuleList([nn.Linear(self.feature_dim, 512) for _ in self.mta_layer_pairs])
+        self.mta_layer_projs = nn.ModuleList([nn.Linear(512, 512) for _ in self.mta_layer_pairs])
+        self.last_mta_features = None
         self.use_depth = bool(use_depth)
         self.freeze = bool(freeze)
         self.use_lora = bool(use_lora)
@@ -336,7 +342,25 @@ class VGGTFeatureEncoder(nn.Module):
         )
         with grad_context(), amp_context:
             aggregated_tokens, patch_start = self.encoder.aggregator(images)
-        features = aggregated_tokens[-1] if isinstance(aggregated_tokens, (list, tuple)) else aggregated_tokens
+        token_layers = aggregated_tokens if isinstance(aggregated_tokens, (list, tuple)) else [aggregated_tokens]
+        self.last_mta_features = {}
+        for idx, (lo, hi) in enumerate(self.mta_layer_pairs):
+            if hi >= len(token_layers):
+                break
+            lo_tokens, hi_tokens = token_layers[lo], token_layers[hi]
+            if lo_tokens.shape != hi_tokens.shape:
+                continue
+            pair = 0.5 * (lo_tokens + hi_tokens)
+            pair = pair[:, :, int(patch_start or 0):]
+            n = pair.shape[2]
+            side = int(math.sqrt(n))
+            if side * side != n:
+                continue
+            b, v = pair.shape[:2]
+            pair = self.mta_pair_input_projs[idx](pair).reshape(b*v, side, side, 512).permute(0,3,1,2)
+            pair = self.mta_layer_pool(pair).flatten(2).transpose(1,2).reshape(b,v,1024,512)
+            self.last_mta_features[hi] = self.mta_layer_projs[idx](pair)
+        features = token_layers[-1]
         patch_start = int(patch_start or getattr(self.encoder.aggregator, "patch_start_idx", 0))
         if features.ndim != 4:
             raise ValueError(f"VGGT feature tensor must be [B,V,P,D], got {tuple(features.shape)}")

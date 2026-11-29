@@ -569,10 +569,12 @@ class FlowMatchingV2(FlowMatchingV1):
             self._gaussian_lpips_holder = []
             if self.gaussian_world_model:
                 self.gaussian_mta = MotionAwareTemporalEncoder(
-                    embed_dim=vlm_hidden_size,
+                    embed_dim=512,
                     num_heads=int(getattr(self.config, "gaussian_mta_heads", 8)),
-                    num_layers=int(getattr(self.config, "gaussian_mta_layers", 3)),
+                    num_layers=3,
                 )
+                self.gaussian_future_query_to_mta = nn.Linear(vlm_hidden_size, 512)
+                self.gaussian_mta_to_future = nn.Linear(512, vlm_hidden_size)
                 self.gaussian_future_depth_head = nn.Linear(vlm_hidden_size, 1)
                 self.gaussian_future_flow_head = nn.Linear(vlm_hidden_size, 3)
                 self.gaussian_future_query_tokens = nn.Parameter(
@@ -585,6 +587,8 @@ class FlowMatchingV2(FlowMatchingV1):
                 self.gaussian_mta = None
                 self.gaussian_future_depth_head = None
                 self.gaussian_future_flow_head = None
+                self.gaussian_future_query_to_mta = None
+                self.gaussian_mta_to_future = None
         else:
             self.gaussian_vggt = None
             self.gaussian_3d_adapter = None
@@ -734,6 +738,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 self._gaussian_vggt_depth = None
                 self._gaussian_vggt_depth_conf = None
             gaussian_3d_tokens = self.gaussian_3d_adapter(vggt_features).to(dtype=embed_dtype)
+            self.gaussian_vggt._last_mta_features = getattr(self.gaussian_vggt, "last_mta_features", None)
         gaussian_future_tokens = None
         if self.gaussian_world_model and future_gaussian_rgb_images is not None:
             if future_gaussian_rgb_images.ndim == 6:
@@ -749,11 +754,23 @@ class FlowMatchingV2(FlowMatchingV1):
             future_tokens = self.gaussian_3d_adapter(future_features).to(dtype=embed_dtype)
             query = self.gaussian_future_query_tokens.to(device=future_tokens.device, dtype=future_tokens.dtype)
             spatial = self.gaussian_future_spatial_pos.to(device=future_tokens.device, dtype=future_tokens.dtype)
-            future_tokens = future_tokens + query + spatial
-            temporal = torch.stack([gaussian_3d_tokens, future_tokens], dim=1)
-            temporal = self.gaussian_mta(temporal)
-            gaussian_3d_tokens = temporal[:, 0]
-            gaussian_future_tokens = temporal[:, 1]
+            query = query + spatial
+            current_taps = getattr(self.gaussian_vggt, "_last_mta_features", {}) or {}
+            future_taps = getattr(self.gaussian_vggt, "last_mta_features", {}) or {}
+            keys = (11, 17, 23)
+            if all(k in current_taps and k in future_taps for k in keys):
+                layer_features = [
+                    torch.stack([current_taps[k][:, 0], future_taps[k][:, 0]], dim=1)
+                    for k in keys
+                ]
+                motion_query = self.gaussian_future_query_to_mta(query).unsqueeze(1).expand(-1, 2, -1, -1)
+                temporal = self.gaussian_mta(motion_query, layer_features)
+                gaussian_future_tokens = self.gaussian_mta_to_future(temporal[:, 1]).to(dtype=embed_dtype)
+            else:
+                temporal = torch.stack([gaussian_3d_tokens, future_tokens], dim=1)
+                temporal = self.gaussian_mta(temporal)
+                gaussian_future_tokens = temporal[:, 1]
+            gaussian_future_tokens = gaussian_future_tokens + query
             self._gaussian_future_token_count = gaussian_future_tokens.shape[1]
         else:
             self._gaussian_future_token_count = 0

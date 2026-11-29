@@ -152,7 +152,7 @@ train:
   gaussian_num_tokens: 1024
   gaussian_world_model: true
   gaussian_mta_heads: 8
-  gaussian_mta_layers: 2
+  gaussian_mta_layers: 3
   gaussian_future_depth_loss_weight: 0.05
   gaussian_flow_loss_weight: 0.05
   gaussian_vggt_output_grid: 32

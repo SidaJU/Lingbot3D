@@ -569,12 +569,18 @@ class FlowMatchingV2(FlowMatchingV1):
             self._gaussian_lpips_holder = []
             if self.gaussian_world_model:
                 self.gaussian_mta = MotionAwareTemporalEncoder(
-                    dim=vlm_hidden_size,
+                    embed_dim=vlm_hidden_size,
                     num_heads=int(getattr(self.config, "gaussian_mta_heads", 8)),
-                    num_layers=int(getattr(self.config, "gaussian_mta_layers", 2)),
+                    num_layers=int(getattr(self.config, "gaussian_mta_layers", 3)),
                 )
                 self.gaussian_future_depth_head = nn.Linear(vlm_hidden_size, 1)
-                self.gaussian_future_flow_head = nn.Linear(vlm_hidden_size, 2)
+                self.gaussian_future_flow_head = nn.Linear(vlm_hidden_size, 3)
+                self.gaussian_future_query_tokens = nn.Parameter(
+                    torch.randn(1, self.gaussian_num_tokens, vlm_hidden_size) * 0.02
+                )
+                self.gaussian_future_spatial_pos = nn.Parameter(
+                    torch.randn(1, self.gaussian_num_tokens, vlm_hidden_size) * 0.02
+                )
             else:
                 self.gaussian_mta = None
                 self.gaussian_future_depth_head = None
@@ -741,6 +747,9 @@ class FlowMatchingV2(FlowMatchingV1):
                 )
             future_features = self.gaussian_vggt(future_input)
             future_tokens = self.gaussian_3d_adapter(future_features).to(dtype=embed_dtype)
+            query = self.gaussian_future_query_tokens.to(device=future_tokens.device, dtype=future_tokens.dtype)
+            spatial = self.gaussian_future_spatial_pos.to(device=future_tokens.device, dtype=future_tokens.dtype)
+            future_tokens = future_tokens + query + spatial
             temporal = torch.stack([gaussian_3d_tokens, future_tokens], dim=1)
             temporal = self.gaussian_mta(temporal)
             gaussian_3d_tokens = temporal[:, 0]
@@ -1518,7 +1527,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 outputs_embeds.shape[0], 1, grid, grid
             )
             future_flow_pred = self.gaussian_future_flow_head(future_hidden).reshape(
-                outputs_embeds.shape[0], grid, grid, 2
+                outputs_embeds.shape[0], grid, grid, 3
             )
             if future_depth_targets is not None:
                 target = future_depth_targets[:, 0] if future_depth_targets.ndim == 5 else future_depth_targets

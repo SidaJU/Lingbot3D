@@ -983,6 +983,9 @@ def main():
                 render_target_images = pil_images
                 future_pil_images = micro_batch.pop('future_pil_images', None)
                 gaussian_flow_targets = micro_batch.pop('gaussian_flow_targets', None)
+                if gaussian_flow_targets is None:
+                    gaussian_flow_targets = micro_batch.pop('future_flow_3d', None)
+                micro_batch.pop('future_flow_valid_mask', None)
                 if gaussian_flow_targets is None and future_pil_images is not None and float(getattr(args.train, 'gaussian_flow_loss_weight', 0.0)) > 0:
                     try:
                         gaussian_flow_targets = estimate_rgb_flow(render_target_images, future_pil_images)

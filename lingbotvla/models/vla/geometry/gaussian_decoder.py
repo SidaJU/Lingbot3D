@@ -330,7 +330,10 @@ class GaussianParameterDecoder(nn.Module):
         token_grid = token_grid.reshape(
             tokens.shape[0], tokens.shape[2], self.input_grid_size, self.input_grid_size
         )
-        token_grid = F.interpolate(token_grid, size=(32, 32), mode="bilinear", align_corners=False)
+        # A 1024-token static path already has a native 32x32 grid. Keep the
+        # interpolation only for legacy 256-token checkpoints.
+        if self.input_grid_size != 32:
+            token_grid = F.interpolate(token_grid, size=(32, 32), mode="bilinear", align_corners=False)
         token_grid = self.input_proj(token_grid)
 
         # Empty cache in case a future branch is later re-enabled.

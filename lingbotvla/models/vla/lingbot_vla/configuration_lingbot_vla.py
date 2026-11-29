@@ -135,6 +135,7 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_vggt_model_path: Optional[str] = None,
         gaussian_vggt_image_size: int = 518,
         gaussian_vggt_feature_dim: int = 2048,
+        gaussian_vggt_output_grid: int = 32,
         gaussian_vggt_freeze: bool = True,
         gaussian_vggt_use_lora: bool = True,
         gaussian_vggt_lora_rank: int = 8,
@@ -198,6 +199,7 @@ class LingbotVLAConfig(PretrainedConfig):
         self.gaussian_vggt_model_path = gaussian_vggt_model_path
         self.gaussian_vggt_image_size = gaussian_vggt_image_size
         self.gaussian_vggt_feature_dim = gaussian_vggt_feature_dim
+        self.gaussian_vggt_output_grid = gaussian_vggt_output_grid
         self.gaussian_vggt_freeze = gaussian_vggt_freeze
         self.gaussian_vggt_use_lora = gaussian_vggt_use_lora
         self.gaussian_vggt_lora_rank = gaussian_vggt_lora_rank

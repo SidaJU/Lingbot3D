@@ -117,7 +117,7 @@ def _is_vggt_lora_parameter(name: str) -> bool:
 
 
 class VGGTFeatureEncoder(nn.Module):
-    """Run the real VGGT aggregator and return ``[B,V,256,D]`` patch tokens."""
+    """Run VGGT and return ``[B,V,G*G,D]`` spatial tokens."""
 
     def __init__(
         self,

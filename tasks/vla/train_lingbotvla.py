@@ -245,6 +245,7 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_lpips_cache_dir: Optional[str] = field(default=None, metadata={"help": "Local TORCH_HOME for LPIPS backbone weights."})
     gaussian_vggt_model_path: Optional[str] = field(default=None, metadata={"help": "VGGT checkpoint path."})
     gaussian_vggt_image_size: int = field(default=518, metadata={"help": "VGGT input image size."})
+    gaussian_vggt_output_grid: int = field(default=32, metadata={"help": "VGGT spatial token grid side."})
     gaussian_vggt_feature_dim: int = field(default=2048, metadata={"help": "VGGT feature width."})
     gaussian_vggt_freeze: bool = field(default=True, metadata={"help": "Freeze VGGT pretrained weights."})
     gaussian_vggt_use_lora: bool = field(

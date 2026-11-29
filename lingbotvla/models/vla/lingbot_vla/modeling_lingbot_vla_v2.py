@@ -525,6 +525,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 model_path=vggt_path,
                 image_size=int(getattr(self.config, "gaussian_vggt_image_size", 518)),
                 feature_dim=int(getattr(self.config, "gaussian_vggt_feature_dim", 2048)),
+                output_grid=int(getattr(self.config, "gaussian_vggt_output_grid", 32)),
                 freeze=bool(getattr(self.config, "gaussian_vggt_freeze", True)),
                 use_depth=bool(getattr(self.config, "gaussian_use_vggt_depth_target", True)),
                 use_lora=bool(getattr(self.config, "gaussian_vggt_use_lora", True)),

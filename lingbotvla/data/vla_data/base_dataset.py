@@ -245,6 +245,29 @@ class VLADataset(Dataset):
             )
         # [SIDA--]
 
+        # [SIDA++] offline pseudo 3D scene-flow targets for Gaussian world model
+        flow_root = getattr(dataset_config, "flow_metadata_root", None)
+        self.flow_metadata_index = None
+        if flow_root:
+            from ...models.vla.geometry.flow_metadata import FlowSidecarIndex, resolve_flow_metadata_root
+
+            flow_root = resolve_flow_metadata_root(flow_root, repo_id)
+            self.flow_metadata_index = FlowSidecarIndex(flow_root)
+            self._flow_image_hw = tuple(image_size)
+            flow_lengths = self.flow_metadata_index.frame_counts
+            if len(flow_lengths) != len(expected_episode_lengths) or any(
+                int(count) != length
+                for count, length in zip(flow_lengths, expected_episode_lengths)
+            ):
+                raise ValueError(
+                    "flow sidecar episode lengths do not match LeRobot episode lengths; "
+                    "regenerate the flow sidecars"
+                )
+            self.feature_transform.feature_to_keep.update(
+                {"future_flow_3d", "future_flow_valid_mask"}
+            )
+        # [SIDA--]
+
         # [SIDA++] offline Depth Anything V2 targets for Gaussian depth loss
         depth_root = getattr(dataset_config, "depth_metadata_root", None)
         self.depth_metadata_index = None
@@ -365,6 +388,27 @@ class VLADataset(Dataset):
                     align_corners=False,
                 ).squeeze(1)
             raw_item["gaussian_depth_targets"] = depths.unsqueeze(1)
+        # [SIDA--]
+        # [SIDA++] offline pseudo 3D scene-flow targets (t -> t+future_stride)
+        if self.flow_metadata_index is not None:
+            episode_index = int(torch.as_tensor(raw_item["episode_index"]).reshape(-1)[0].item())
+            frame_index = int(torch.as_tensor(raw_item["frame_index"]).reshape(-1)[0].item())
+            flow3d, flow_valid = self.flow_metadata_index.for_frame(episode_index, frame_index)
+            flow_hw = self._flow_image_hw
+            if flow3d.shape[-2:] != flow_hw:
+                flow3d = F.interpolate(
+                    torch.from_numpy(flow3d).permute(2, 0, 1).unsqueeze(0),
+                    size=flow_hw,
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze(0).permute(1, 2, 0).numpy()
+                flow_valid = F.interpolate(
+                    torch.from_numpy(flow_valid).unsqueeze(0).unsqueeze(0).float(),
+                    size=flow_hw,
+                    mode="nearest",
+                ).squeeze(0).squeeze(0).numpy().astype(bool)
+            raw_item["future_flow_3d"] = torch.from_numpy(np.ascontiguousarray(flow3d)).float()
+            raw_item["future_flow_valid_mask"] = torch.from_numpy(np.ascontiguousarray(flow_valid)).bool()
         # [SIDA--]
         if (
             self.use_future_image

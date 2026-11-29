@@ -194,6 +194,15 @@ class DataArguments:
             )
         },
     )
+    flow_metadata_root: str = field(
+        default=None,
+        metadata={
+            "help": (
+                "Directory containing offline pseudo 3D scene-flow sidecar manifest.json files. "
+                "Leave unset to keep RGB-only flow fallback."
+            )
+        },
+    )
     depth_metadata_root: str = field(
         default=None,
         metadata={

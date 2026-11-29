@@ -25,6 +25,7 @@ data:
   # Server override: --data.camera_metadata_root /actual/path/to/camera_sidecars
   camera_metadata_root: ./data/camera_sidecars
   depth_metadata_root: ./data/depth_sidecars
+  flow_metadata_root: ./data/flow_sidecars
   # [SIDA--]
   norm_type:
     - arm.position: bounds_99_woclip

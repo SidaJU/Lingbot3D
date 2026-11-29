@@ -1,4 +1,5 @@
 import json
+from lingbotvla.models.vla.geometry.temporal_mta import estimate_rgb_flow
 import os
 import re
 import time
@@ -982,6 +983,11 @@ def main():
                 render_target_images = pil_images
                 future_pil_images = micro_batch.pop('future_pil_images', None)
                 gaussian_flow_targets = micro_batch.pop('gaussian_flow_targets', None)
+                if gaussian_flow_targets is None and future_pil_images is not None and float(getattr(args.train, 'gaussian_flow_loss_weight', 0.0)) > 0:
+                    try:
+                        gaussian_flow_targets = estimate_rgb_flow(render_target_images, future_pil_images)
+                    except Exception as exc:
+                        logger.warning('Gaussian flow target generation failed: %s', exc)
                 gaussian_depth_targets = micro_batch.pop('gaussian_depth_targets', None)
                 # [SIDA--]
                 if use_depth_align:

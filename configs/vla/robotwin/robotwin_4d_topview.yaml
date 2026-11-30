@@ -179,8 +179,8 @@ train:
   # Decoder emits 8*sigmoid(depth_logits); keep the loss range identical.
   gaussian_depth_min: 0.05
   gaussian_depth_max: 8.0
-  # DA2 sidecars store relative disparity (near=large); convert to metric depth.
-  gaussian_depth_target_is_disparity: true
+  # Official GaussianDream applies L1 directly to raw DA2 depth output.
+  gaussian_depth_target_is_disparity: false
   gaussian_depth_target_metric_max: 8.0
   gaussian_depth_target_disparity_offset: 1.0
   gaussian_depth_scale_align: false

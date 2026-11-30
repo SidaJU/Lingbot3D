@@ -98,14 +98,14 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_num_tokens: int = 256,
         gaussian_world_model: bool = False,
         gaussian_mta_heads: int = 8,
-        gaussian_mta_layers: int = 2,
+        gaussian_mta_layers: int = 3,
         gaussian_future_depth_loss_weight: float = 0.05,
         gaussian_flow_loss_weight: float = 0.0,
         gaussian_future_prediction_horizon: int = 5,
         gaussian_future_prediction_offsets: tuple = (1, 2, 3, 4, 5),
         gaussian_temporal_context_offsets: tuple = (-10, -5, 0),
         gaussian_use_velocity_future_gaussians: bool = True,
-        gaussian_velocity_world_model_scale: float = 2.0,
+        gaussian_velocity_world_model_scale: float = 4.0,
         gaussian_use_future_depth_aux: bool = True,
         gaussian_future_depth_aux_downsample: int = 2,
         gaussian_future_depth_aux_loss_weight: float = 0.02,
@@ -128,6 +128,7 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_flow_channel_weights: tuple = (1.0, 1.0, 2.0),
         gaussian_flow_horizon_weights: tuple = (1.0, 1.0, 1.0, 1.0, 1.0),
         gaussian_slot_transform_reg_weight: float = 1e-3,
+        gaussian_future_delta_reg_weight: float = 1e-4,
         gaussian_output_grid_size: int = 256,
         gaussian_adapter_dim: int = 512,
         gaussian_adapter_heads: int = 8,
@@ -140,7 +141,7 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_use_fused_rasterizer: bool = True,
         gaussian_render_views: Optional[list] = None,
         gaussian_scale_reg_weight: float = 0.001,
-        gaussian_opacity_reg_weight: float = 0.001,
+        gaussian_opacity_reg_weight: float = 0.01,
         gaussian_edge_smooth_weight: float = 0.01,
         gaussian_sh_dc_reg_weight: float = 0.01,
         gaussian_use_vggt_depth_target: bool = True,
@@ -225,6 +226,7 @@ class LingbotVLAConfig(PretrainedConfig):
         self.gaussian_flow_channel_weights = tuple(gaussian_flow_channel_weights)
         self.gaussian_flow_horizon_weights = tuple(float(v) for v in gaussian_flow_horizon_weights)
         self.gaussian_slot_transform_reg_weight = gaussian_slot_transform_reg_weight
+        self.gaussian_future_delta_reg_weight = gaussian_future_delta_reg_weight
         self.gaussian_output_grid_size = gaussian_output_grid_size
         self.gaussian_adapter_dim = gaussian_adapter_dim
         self.gaussian_adapter_heads = gaussian_adapter_heads

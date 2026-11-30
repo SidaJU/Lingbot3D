@@ -579,7 +579,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 self.gaussian_mta = MotionAwareTemporalEncoder(
                     embed_dim=512,
                     num_heads=int(getattr(self.config, "gaussian_mta_heads", 8)),
-                    num_layers=3,
+                    num_layers=int(getattr(self.config, "gaussian_mta_layers", 3)),
                 )
                 self.gaussian_future_query_to_mta = nn.Linear(vlm_hidden_size, 512)
                 self.gaussian_mta_to_future = nn.Linear(512, vlm_hidden_size)
@@ -1105,23 +1105,34 @@ class FlowMatchingV2(FlowMatchingV1):
 
     @staticmethod
     def _gaussian_select_depth_target(depth_target, index: int = 0):
-        """Select one [B,1,H,W] depth frame from a [B,H,W]/[B,1,H,W]/[B,T,...] target."""
+        """Select one [B,1,H,W] depth frame from supported Gaussian targets.
+
+        Supported layouts after batching:
+            [B,H,W]                 current single-view depth
+            [B,1,H,W]               current single-view depth with channel
+            [B,V,1,H,W]             current multi-view depth (V=camera view)
+            [B,T,1,H,W]             legacy multi-horizon depth
+            [B,T,V,1,H,W]           future multi-horizon depth
+            [B,P,V,1,H,W]           past multi-frame depth
+        """
         if depth_target is None:
             return None
         selected = depth_target
+        index = max(0, int(index))
         if selected.ndim == 6:
-            # [B, T, V, 1, H, W] -> choose view 0, then horizon frame.
-            selected = selected[:, :, :1]
-            selected = selected[:, min(int(index), selected.shape[1] - 1)]
+            # [B,T/P,V,1,H,W] -> choose frame/horizon first, then view 0.
+            frame = min(index, selected.shape[1] - 1)
+            selected = selected[:, frame, 0]
         elif selected.ndim == 5:
-            # [B, V, 1, H, W] -> choose agent/top view.
-            selected = selected[:, :1]
-            if selected.shape[1] > 1:
-                selected = selected[:, min(int(index), selected.shape[1] - 1)]
+            # [B,V,1,H,W] for current target or [B,T,1,H,W] legacy target.
+            frame = min(index, selected.shape[1] - 1)
+            selected = selected[:, frame]
         elif selected.ndim == 4 and selected.shape[1] > 1:
-            selected = selected[:, min(int(index), selected.shape[1] - 1)]
-        if selected.ndim == 3:
+            selected = selected[:, min(index, selected.shape[1] - 1)]
+        elif selected.ndim == 3:
             selected = selected.unsqueeze(1)
+        if selected.ndim == 5 and selected.shape[1] == 1:
+            selected = selected[:, 0]
         if selected.ndim != 4 or selected.shape[1] != 1:
             return None
         return selected
@@ -1342,7 +1353,7 @@ class FlowMatchingV2(FlowMatchingV1):
         metrics["gaussian_render/reg_loss"] = reg_loss.detach()
         render_loss = render_loss + reg_loss
         if getattr(gaussian_params, "sh", None) is not None:
-            sh_dc_reg = float(getattr(self.config, "gaussian_sh_dc_reg_weight", 0.01)) * gaussian_params.sh[..., 0, :].square().mean()
+            sh_dc_reg = float(getattr(self.config, "gaussian_sh_dc_reg_weight", 0.01)) * gaussian_params.sh.square().mean()
             render_loss = render_loss + sh_dc_reg
             metrics["gaussian_render/sh_dc_reg"] = sh_dc_reg.detach()
 
@@ -1761,6 +1772,7 @@ class FlowMatchingV2(FlowMatchingV1):
             rendered_depth_terms = []
             flow_terms = []
             velocity_reg_terms = []
+            delta_reg_terms = []
             motion_prior = None
             if bool(getattr(self.config, "gaussian_use_future_motion_gate", False)):
                 prior_kwargs = self._gaussian_motion_weight_kwargs()
@@ -1773,23 +1785,33 @@ class FlowMatchingV2(FlowMatchingV1):
                     if current_for_prior.detach().amax() > 1.5:
                         current_for_prior = current_for_prior / 255.0
                 past_for_prior = None
+                past_rgb_valid = None
                 if (
                     gaussian_past_rgb_images is not None
                     and gaussian_past_rgb_images.ndim == 6
                     and gaussian_past_rgb_images.shape[2] > 0
                 ):
-                    past_for_prior = gaussian_past_rgb_images[:, :, 0].float().to(outputs_embeds.device)
+                    # Data loader stores past RGB as [B,V,P,C,H,W]; convert to
+                    # [B,P,V,C,H,W] so the outer loop walks past frames.
+                    past_for_prior = (
+                        gaussian_past_rgb_images.permute(0, 2, 1, 3, 4, 5)
+                        .contiguous()
+                        .float()
+                        .to(outputs_embeds.device)
+                    )
                     if past_for_prior.detach().amax() > 1.5:
                         past_for_prior = past_for_prior / 255.0
+                if gaussian_past_rgb_valid is not None and gaussian_past_rgb_valid.ndim == 3:
+                    # [B,V,P] -> [B,P,V].
+                    past_rgb_valid = gaussian_past_rgb_valid.permute(0, 2, 1).contiguous()
                 if current_for_prior is not None and past_for_prior is not None:
                     aggregated_prior = None
                     current_depth = self._gaussian_select_depth_target(gaussian_depth_targets, 0)
                     for past_idx in range(past_for_prior.shape[1]):
                         if (
-                            gaussian_past_rgb_valid is not None
-                            and gaussian_past_rgb_valid.ndim == 3
-                            and gaussian_past_rgb_valid.shape[-1] > past_idx
-                            and not bool(gaussian_past_rgb_valid[:, 0, past_idx].all())
+                            past_rgb_valid is not None
+                            and past_rgb_valid.shape[1] > past_idx
+                            and not bool(past_rgb_valid[:, past_idx, 0].all())
                         ):
                             continue
                         if (
@@ -1799,7 +1821,7 @@ class FlowMatchingV2(FlowMatchingV1):
                             and not bool(gaussian_past_depth_valid[:, past_idx, 0].all())
                         ):
                             continue
-                        past_rgb = past_for_prior[:, past_idx]
+                        past_rgb = past_for_prior[:, past_idx, 0]
                         past_depth = self._gaussian_select_depth_target(
                             gaussian_past_depth_targets, past_idx
                         ) if gaussian_past_depth_targets is not None else None
@@ -1845,6 +1867,10 @@ class FlowMatchingV2(FlowMatchingV1):
                 )
                 if future_params.velocity_reg is not None:
                     velocity_reg_terms.append(horizon_weights[horizon_idx] * future_params.velocity_reg)
+                if float(getattr(self.config, "gaussian_future_delta_reg_weight", 1e-4)) > 0.0:
+                    delta_reg_terms.append(
+                        horizon_weights[horizon_idx] * future_hidden.float().pow(2).mean()
+                    )
                 if (
                     future_params.future_depth_aux is not None
                     and future_gaussian_depth_targets is not None
@@ -1941,7 +1967,9 @@ class FlowMatchingV2(FlowMatchingV1):
                                         current_rgb, size=target.shape[-2:], mode="bilinear", align_corners=False
                                     )
                                 current_depth = self._gaussian_select_depth_target(gaussian_depth_targets, 0)
-                                future_depth = self._gaussian_select_depth_target(future_depth_targets, horizon_idx)
+                                future_depth = self._gaussian_select_depth_target(
+                                    future_gaussian_depth_targets, horizon_idx
+                                )
                                 if current_depth is not None:
                                     current_depth = current_depth.to(outputs_embeds.device)
                                 if future_depth is not None:
@@ -1977,7 +2005,7 @@ class FlowMatchingV2(FlowMatchingV1):
                             )
                             future_frame_loss = future_frame_loss + float(
                                 getattr(self.config, "gaussian_sh_dc_reg_weight", 0.01)
-                            ) * future_params.sh[..., 0, :].square().mean()
+                            ) * future_params.sh.square().mean()
                             edge_weight = float(getattr(self.config, "gaussian_edge_smooth_weight", 0.01))
                             if edge_weight > 0.0 and future_params.depth_map is not None:
                                 edge_target = target_frame[:, 0].float().to(outputs_embeds.device)
@@ -2075,6 +2103,9 @@ class FlowMatchingV2(FlowMatchingV1):
             + float(getattr(self.config, "gaussian_future_render_loss_weight", 0.2)) * loss_future_gaussian_render
             + float(getattr(self.config, "gaussian_slot_transform_reg_weight", 1e-3)) * (
                 torch.stack(velocity_reg_terms).sum() if "velocity_reg_terms" in locals() and velocity_reg_terms else loss_gaussian.new_zeros(())
+            )
+            + float(getattr(self.config, "gaussian_future_delta_reg_weight", 1e-4)) * (
+                torch.stack(delta_reg_terms).sum() if "delta_reg_terms" in locals() and delta_reg_terms else loss_gaussian.new_zeros(())
             )
         )
 

@@ -563,6 +563,8 @@ class FlowMatchingV2(FlowMatchingV1):
                 velocity_world_model_scale=float(getattr(self.config, "gaussian_velocity_world_model_scale", 2.0)),
                 use_future_depth_aux=bool(getattr(self.config, "gaussian_use_future_depth_aux", True)),
                 future_depth_aux_downsample=int(getattr(self.config, "gaussian_future_depth_aux_downsample", 2)),
+                use_future_motion_gate=bool(getattr(self.config, "gaussian_use_future_motion_gate", False)),
+                future_motion_gate_floor=float(getattr(self.config, "gaussian_future_motion_gate_floor", 0.1)),
             )
             self.gaussian_renderer = DifferentiableGaussianRenderer(
                 render_size=int(getattr(self.config, "gaussian_render_size", 224)),
@@ -1736,6 +1738,40 @@ class FlowMatchingV2(FlowMatchingV1):
             rendered_depth_terms = []
             flow_terms = []
             velocity_reg_terms = []
+            motion_prior = None
+            if bool(getattr(self.config, "gaussian_use_future_motion_gate", False)):
+                prior_kwargs = self._gaussian_motion_weight_kwargs()
+                min_weight = float(prior_kwargs["min_weight"])
+                max_weight = float(prior_kwargs["max_weight"])
+                prior_denom = max(1e-6, max_weight - min_weight)
+                current_for_prior = None
+                future_for_prior = None
+                if render_target_images is not None and render_target_images.ndim == 5:
+                    current_for_prior = render_target_images[:, 0].float().to(outputs_embeds.device)
+                    if current_for_prior.detach().amax() > 1.5:
+                        current_for_prior = current_for_prior / 255.0
+                if future_gaussian_rgb_images is not None and future_gaussian_rgb_images.ndim >= 5:
+                    future_for_prior = future_gaussian_rgb_images
+                    if future_for_prior.ndim == 6:
+                        future_for_prior = future_for_prior[:, 0]
+                    future_for_prior = future_for_prior[:, 0].float().to(outputs_embeds.device)
+                    if future_for_prior.detach().amax() > 1.5:
+                        future_for_prior = future_for_prior / 255.0
+                if current_for_prior is not None and future_for_prior is not None:
+                    if current_for_prior.shape[-2:] != future_for_prior.shape[-2:]:
+                        future_for_prior = F.interpolate(
+                            future_for_prior, size=current_for_prior.shape[-2:], mode="bilinear", align_corners=False
+                        )
+                    prior_weights = build_motion_weight_map(
+                        current_rgb=current_for_prior.detach(),
+                        future_rgb=future_for_prior.detach(),
+                        current_depth=self._gaussian_select_depth_target(gaussian_depth_targets, 0),
+                        future_depth=self._gaussian_select_depth_target(future_gaussian_depth_targets, 0),
+                        **prior_kwargs,
+                    )
+                    if prior_weights is not None:
+                        motion_prior = ((prior_weights - min_weight) / prior_denom).clamp(0.0, 1.0)
+                        align_metrics["gaussian_motion_prior_mean"] = motion_prior.detach().mean()
             if static_params is not None:
                 # GaussianDream freezes the current-frame template before
                 # rolling it forward.  Future losses therefore train the
@@ -1760,6 +1796,7 @@ class FlowMatchingV2(FlowMatchingV1):
                     horizon_idx=horizon_idx,
                     velocity_time_factor=float(configured_offsets[horizon_idx] / configured_offsets[0]),
                     base_depth=getattr(static_params, "depth_map", None),
+                    motion_prior=motion_prior,
                 )
                 if future_params.velocity_reg is not None:
                     velocity_reg_terms.append(horizon_weights[horizon_idx] * future_params.velocity_reg)

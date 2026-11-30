@@ -343,6 +343,8 @@ class GaussianParameterDecoder(nn.Module):
         velocity_world_model_scale: float = 2.0,
         use_future_depth_aux: bool = False,
         future_depth_aux_downsample: int = 2,
+        use_future_motion_gate: bool = False,
+        future_motion_gate_floor: float = 0.1,
     ) -> None:
         super().__init__()
         self.input_num_tokens = int(input_num_tokens)
@@ -361,6 +363,10 @@ class GaussianParameterDecoder(nn.Module):
         self.velocity_world_model_scale = float(velocity_world_model_scale)
         self.use_future_depth_aux = bool(use_future_depth_aux)
         self.future_depth_aux_downsample = max(1, int(future_depth_aux_downsample))
+        self.use_future_motion_gate = bool(use_future_motion_gate)
+        self.future_motion_gate_floor = min(
+            max(float(future_motion_gate_floor), 0.0), 1.0
+        )
         self.norm = nn.LayerNorm(hidden_dim)
         # LingBot-only 2560 -> 2048 interface from the architecture plan.
         self.input_proj = nn.Conv2d(hidden_dim, self.token_dim, kernel_size=1)
@@ -508,10 +514,19 @@ class GaussianParameterDecoder(nn.Module):
         if self.future_depth_head is None: return None
         return self.future_depth_head(self._shared_features_from_tokens(tokens), horizon_idx=horizon_idx)
 
-    def decode_future_from_static(self, tokens: Tensor, static_params: GaussianParameters, horizon_idx: int = 0, velocity_time_factor: float | None = None, base_depth: Tensor | None = None) -> GaussianParameters:
+    def decode_future_from_static(self, tokens: Tensor, static_params: GaussianParameters, horizon_idx: int = 0, velocity_time_factor: float | None = None, base_depth: Tensor | None = None, motion_prior: Tensor | None = None) -> GaussianParameters:
         if self.velocity_head is None: raise RuntimeError('use_velocity_future_gaussians is disabled')
         motion = self.velocity_head(self._shared_features_from_tokens(tokens), horizon_idx=horizon_idx)
         nu_map = motion['nu_xyz_map'].to(dtype=static_params.means.dtype)
+        if self.use_future_motion_gate and motion_prior is not None:
+            prior = motion_prior.to(device=nu_map.device, dtype=nu_map.dtype)
+            if prior.ndim == 3:
+                prior = prior.unsqueeze(1)
+            if prior.shape[-2:] != nu_map.shape[-2:]:
+                prior = F.interpolate(prior, size=nu_map.shape[-2:], mode='bilinear', align_corners=False)
+            prior = prior.clamp(0.0, 1.0)
+            gate = self.future_motion_gate_floor + (1.0 - self.future_motion_gate_floor) * prior
+            nu_map = nu_map * gate
         b, _, h, w = nu_map.shape; n = static_params.means.shape[1]
         if h * w != n: raise ValueError(f'velocity grid {h}x{w} does not match Gaussian count {n}')
         nu = nu_map.permute(0, 2, 3, 1).reshape(b, n, 3)

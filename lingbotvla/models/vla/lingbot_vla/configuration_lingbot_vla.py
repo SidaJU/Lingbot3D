@@ -116,6 +116,8 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_future_motion_blur_kernel: int = 9,
         gaussian_future_motion_min_weight: float = 0.35,
         gaussian_future_motion_max_weight: float = 4.0,
+        gaussian_use_future_motion_gate: bool = False,
+        gaussian_future_motion_gate_floor: float = 0.1,
         gaussian_future_horizon_loss_decay: float = 1.0,
         gaussian_future_horizon_curriculum_steps: int = 5000,
         gaussian_future_horizon_early_min_weight: float = 0.2,
@@ -147,7 +149,7 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_depth_conf_threshold: float = 0.5,
         gaussian_depth_min: float = 0.05,
         gaussian_depth_max: float = 8.0,
-        gaussian_depth_target_is_disparity: bool = False,
+        gaussian_depth_target_is_disparity: bool = True,
         gaussian_depth_target_metric_max: float = 8.0,
         gaussian_depth_target_disparity_offset: float = 1.0,
         gaussian_depth_scale_align: bool = False,
@@ -210,6 +212,8 @@ class LingbotVLAConfig(PretrainedConfig):
         self.gaussian_future_motion_blur_kernel = gaussian_future_motion_blur_kernel
         self.gaussian_future_motion_min_weight = gaussian_future_motion_min_weight
         self.gaussian_future_motion_max_weight = gaussian_future_motion_max_weight
+        self.gaussian_use_future_motion_gate = gaussian_use_future_motion_gate
+        self.gaussian_future_motion_gate_floor = gaussian_future_motion_gate_floor
         self.gaussian_future_horizon_loss_decay = gaussian_future_horizon_loss_decay
         self.gaussian_future_horizon_curriculum_steps = gaussian_future_horizon_curriculum_steps
         self.gaussian_future_horizon_early_min_weight = gaussian_future_horizon_early_min_weight

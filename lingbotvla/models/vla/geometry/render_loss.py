@@ -274,6 +274,13 @@ def da2_disparity_to_metric_depth(
     target in the same monotonic space as the prediction, which is required by
     the official linear L1 depth loss.
 
+    DA2 raw output is disparity-like (near pixels have larger values), while
+    GaussianDream's decoder uses camera-space z/depth for backprojection
+    (near pixels have smaller values). Applying L1 directly to raw DA2 output
+    would therefore supervise the opposite geometry. This inversion is kept as
+    an explicit compatibility option because the official script stores raw
+    DA2 predictions, but geometry-consistent training must enable it.
+
     The conversion is deterministic and elementwise. A positive
     ``disparity_offset`` keeps the inverse finite and spreads low-disparity
     background values instead of hard-clamping every ``disp <= 1`` pixel to the

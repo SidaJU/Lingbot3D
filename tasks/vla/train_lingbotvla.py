@@ -222,6 +222,8 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_future_motion_blur_kernel: int = field(default=9, metadata={"help": "Motion weight blur kernel."})
     gaussian_future_motion_min_weight: float = field(default=0.35, metadata={"help": "Minimum M_attn weight."})
     gaussian_future_motion_max_weight: float = field(default=4.0, metadata={"help": "Maximum M_attn weight."})
+    gaussian_use_future_motion_gate: bool = field(default=False, metadata={"help": "Gate velocity field with a motion prior."})
+    gaussian_future_motion_gate_floor: float = field(default=0.1, metadata={"help": "Minimum velocity gate value."})
     gaussian_future_horizon_loss_decay: float = field(default=1.0, metadata={"help": "Future horizon loss decay."})
     gaussian_future_horizon_curriculum_steps: int = field(default=5000, metadata={"help": "Official horizon-weight annealing length."})
     gaussian_future_horizon_early_min_weight: float = field(default=0.2, metadata={"help": "Official early weight for the last horizon."})
@@ -254,8 +256,8 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_depth_min: float = field(default=0.05, metadata={"help": "Minimum depth used by the depth loss."})
     gaussian_depth_max: float = field(default=8.0, metadata={"help": "Maximum depth used by the depth loss."})
     gaussian_depth_target_is_disparity: bool = field(
-        default=False,
-        metadata={"help": "Use the official raw DA2 depth output as the Gaussian depth target."},
+        default=True,
+        metadata={"help": "Convert DA2 disparity to metric-like depth before Gaussian depth L1."},
     )
     gaussian_depth_target_metric_max: float = field(
         default=8.0,

@@ -171,6 +171,8 @@ train:
   gaussian_future_motion_blur_kernel: 9
   gaussian_future_motion_min_weight: 0.35
   gaussian_future_motion_max_weight: 4.0
+  gaussian_use_future_motion_gate: false
+  gaussian_future_motion_gate_floor: 0.1
   gaussian_future_horizon_loss_decay: 1.0
   gaussian_future_horizon_curriculum_steps: 5000
   gaussian_future_horizon_early_min_weight: 0.2
@@ -195,6 +197,8 @@ train:
   # the ordered camera list above: top, left wrist, right wrist.
   gaussian_render_views:
     - camera_top
+    - camera_wrist_left
+    - camera_wrist_right
   gaussian_scale_reg_weight: 0.001
   gaussian_opacity_reg_weight: 0.001
   gaussian_edge_smooth_weight: 0.01
@@ -209,8 +213,8 @@ train:
   # Decoder emits 8*sigmoid(depth_logits); keep the loss range identical.
   gaussian_depth_min: 0.05
   gaussian_depth_max: 8.0
-  # Official GaussianDream uses raw Depth Anything V2 output as the depth target.
-  gaussian_depth_target_is_disparity: false
+  # DA2 raw output is disparity-like (near=large), while decoder depth is z (near=small).
+  gaussian_depth_target_is_disparity: true
   gaussian_depth_target_metric_max: 8.0
   gaussian_depth_target_disparity_offset: 1.0
   gaussian_depth_scale_align: false

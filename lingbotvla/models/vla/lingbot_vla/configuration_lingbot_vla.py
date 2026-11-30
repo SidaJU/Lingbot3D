@@ -103,6 +103,7 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_flow_loss_weight: float = 0.0,
         gaussian_future_prediction_horizon: int = 5,
         gaussian_future_prediction_offsets: tuple = (1, 2, 3, 4, 5),
+        gaussian_temporal_context_offsets: tuple = (-10, -5, 0),
         gaussian_use_velocity_future_gaussians: bool = True,
         gaussian_velocity_world_model_scale: float = 2.0,
         gaussian_use_future_depth_aux: bool = True,
@@ -199,6 +200,7 @@ class LingbotVLAConfig(PretrainedConfig):
         self.gaussian_flow_loss_weight = gaussian_flow_loss_weight
         self.gaussian_future_prediction_horizon = gaussian_future_prediction_horizon
         self.gaussian_future_prediction_offsets = tuple(int(v) for v in gaussian_future_prediction_offsets)
+        self.gaussian_temporal_context_offsets = tuple(int(v) for v in gaussian_temporal_context_offsets)
         self.gaussian_use_velocity_future_gaussians = gaussian_use_velocity_future_gaussians
         self.gaussian_velocity_world_model_scale = gaussian_velocity_world_model_scale
         self.gaussian_use_future_depth_aux = gaussian_use_future_depth_aux

@@ -1109,8 +1109,15 @@ class FlowMatchingV2(FlowMatchingV1):
         if depth_target is None:
             return None
         selected = depth_target
-        if selected.ndim == 5:
+        if selected.ndim == 6:
+            # [B, T, V, 1, H, W] -> choose view 0, then horizon frame.
+            selected = selected[:, :, :1]
             selected = selected[:, min(int(index), selected.shape[1] - 1)]
+        elif selected.ndim == 5:
+            # [B, V, 1, H, W] -> choose agent/top view.
+            selected = selected[:, :1]
+            if selected.shape[1] > 1:
+                selected = selected[:, min(int(index), selected.shape[1] - 1)]
         elif selected.ndim == 4 and selected.shape[1] > 1:
             selected = selected[:, min(int(index), selected.shape[1] - 1)]
         if selected.ndim == 3:
@@ -1182,6 +1189,7 @@ class FlowMatchingV2(FlowMatchingV1):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        gaussian_motion_reference_images=None,
     ):
         weight = float(getattr(self.config, "gaussian_render_loss_weight", 0.0))
         depth_weight = float(getattr(self.config, "gaussian_depth_loss_weight", 0.0))
@@ -1289,12 +1297,21 @@ class FlowMatchingV2(FlowMatchingV1):
             motion_kwargs = self._gaussian_motion_weight_kwargs()
             motion_weight = None
             if float(motion_kwargs["gain"]) > 0.0:
-                # The current frame uses the same target as reference; motion
-                # weights stay uniform unless a future/unaugmented reference is
-                # supplied. Building it here keeps the M_attn path identical to
-                # the official current-frame call path.
+                reference = target_resized
+                if (
+                    gaussian_motion_reference_images is not None
+                    and gaussian_motion_reference_images.ndim == 5
+                    and view_index < gaussian_motion_reference_images.shape[1]
+                ):
+                    reference = gaussian_motion_reference_images[:, view_index].float().to(target.device)
+                    if reference.detach().amax() > 1.5:
+                        reference = reference / 255.0
+                    if reference.shape[-2:] != target_resized.shape[-2:]:
+                        reference = F.interpolate(
+                            reference, size=target_resized.shape[-2:], mode="bilinear", align_corners=False
+                        )
                 motion_weight = build_motion_weight_map(
-                    current_rgb=target_resized.detach(),
+                    current_rgb=reference.detach(),
                     future_rgb=target_resized.detach(),
                     **motion_kwargs,
                 )
@@ -1576,6 +1593,11 @@ class FlowMatchingV2(FlowMatchingV1):
         future_gaussian_rgb_images=None,
         gaussian_flow_targets=None,
         gaussian_flow_valid_mask=None,
+        gaussian_motion_reference_images=None,
+        gaussian_past_rgb_images=None,
+        gaussian_past_rgb_valid=None,
+        gaussian_past_depth_targets=None,
+        gaussian_past_depth_valid=None,
     ) -> Tensor:
         dtype = state.dtype
         device = state.device
@@ -1645,6 +1667,7 @@ class FlowMatchingV2(FlowMatchingV1):
             camera_extrinsics=camera_extrinsics,
             render_target_images=render_target_images,
             gaussian_depth_targets=gaussian_depth_targets,
+            gaussian_motion_reference_images=gaussian_motion_reference_images,
         )
         align_metrics = dict(gaussian_render_metrics)
         loss_future_gaussian_depth = outputs_embeds.new_zeros(())
@@ -1745,32 +1768,54 @@ class FlowMatchingV2(FlowMatchingV1):
                 max_weight = float(prior_kwargs["max_weight"])
                 prior_denom = max(1e-6, max_weight - min_weight)
                 current_for_prior = None
-                future_for_prior = None
-                if render_target_images is not None and render_target_images.ndim == 5:
-                    current_for_prior = render_target_images[:, 0].float().to(outputs_embeds.device)
+                if gaussian_motion_reference_images is not None and gaussian_motion_reference_images.ndim == 5:
+                    current_for_prior = gaussian_motion_reference_images[:, 0].float().to(outputs_embeds.device)
                     if current_for_prior.detach().amax() > 1.5:
                         current_for_prior = current_for_prior / 255.0
-                if future_gaussian_rgb_images is not None and future_gaussian_rgb_images.ndim >= 5:
-                    future_for_prior = future_gaussian_rgb_images
-                    if future_for_prior.ndim == 6:
-                        future_for_prior = future_for_prior[:, 0]
-                    future_for_prior = future_for_prior[:, 0].float().to(outputs_embeds.device)
-                    if future_for_prior.detach().amax() > 1.5:
-                        future_for_prior = future_for_prior / 255.0
-                if current_for_prior is not None and future_for_prior is not None:
-                    if current_for_prior.shape[-2:] != future_for_prior.shape[-2:]:
-                        future_for_prior = F.interpolate(
-                            future_for_prior, size=current_for_prior.shape[-2:], mode="bilinear", align_corners=False
+                past_for_prior = None
+                if (
+                    gaussian_past_rgb_images is not None
+                    and gaussian_past_rgb_images.ndim == 6
+                    and gaussian_past_rgb_images.shape[2] > 0
+                ):
+                    past_for_prior = gaussian_past_rgb_images[:, :, 0].float().to(outputs_embeds.device)
+                    if past_for_prior.detach().amax() > 1.5:
+                        past_for_prior = past_for_prior / 255.0
+                if current_for_prior is not None and past_for_prior is not None:
+                    aggregated_prior = None
+                    current_depth = self._gaussian_select_depth_target(gaussian_depth_targets, 0)
+                    for past_idx in range(past_for_prior.shape[1]):
+                        if (
+                            gaussian_past_rgb_valid is not None
+                            and gaussian_past_rgb_valid.ndim == 3
+                            and gaussian_past_rgb_valid.shape[-1] > past_idx
+                            and not bool(gaussian_past_rgb_valid[:, 0, past_idx].all())
+                        ):
+                            continue
+                        if (
+                            gaussian_past_depth_valid is not None
+                            and gaussian_past_depth_valid.ndim == 3
+                            and gaussian_past_depth_valid.shape[1] > past_idx
+                            and not bool(gaussian_past_depth_valid[:, past_idx, 0].all())
+                        ):
+                            continue
+                        past_rgb = past_for_prior[:, past_idx]
+                        past_depth = self._gaussian_select_depth_target(
+                            gaussian_past_depth_targets, past_idx
+                        ) if gaussian_past_depth_targets is not None else None
+                        prior_weights = build_motion_weight_map(
+                            current_rgb=past_rgb.detach(),
+                            future_rgb=current_for_prior.detach(),
+                            current_depth=past_depth,
+                            future_depth=current_depth,
+                            **prior_kwargs,
                         )
-                    prior_weights = build_motion_weight_map(
-                        current_rgb=current_for_prior.detach(),
-                        future_rgb=future_for_prior.detach(),
-                        current_depth=self._gaussian_select_depth_target(gaussian_depth_targets, 0),
-                        future_depth=self._gaussian_select_depth_target(future_gaussian_depth_targets, 0),
-                        **prior_kwargs,
-                    )
-                    if prior_weights is not None:
-                        motion_prior = ((prior_weights - min_weight) / prior_denom).clamp(0.0, 1.0)
+                        if prior_weights is None:
+                            continue
+                        normalized = ((prior_weights - min_weight) / prior_denom).clamp(0.0, 1.0)
+                        aggregated_prior = normalized if aggregated_prior is None else torch.maximum(aggregated_prior, normalized)
+                    if aggregated_prior is not None:
+                        motion_prior = aggregated_prior
                         align_metrics["gaussian_motion_prior_mean"] = motion_prior.detach().mean()
             if static_params is not None:
                 # GaussianDream freezes the current-frame template before
@@ -1872,10 +1917,23 @@ class FlowMatchingV2(FlowMatchingV1):
                             motion_kwargs = self._gaussian_motion_weight_kwargs()
                             if (
                                 float(motion_kwargs["gain"]) > 0.0
-                                and render_target_images is not None
-                                and render_target_images.ndim == 5
+                                and (
+                                    render_target_images is not None
+                                    or gaussian_motion_reference_images is not None
+                                )
+                                and (
+                                    render_target_images is not None
+                                    and render_target_images.ndim == 5
+                                    or gaussian_motion_reference_images is not None
+                                    and gaussian_motion_reference_images.ndim == 5
+                                )
                             ):
-                                current_rgb = render_target_images[:, view_index].float().to(outputs_embeds.device)
+                                motion_source = (
+                                    gaussian_motion_reference_images
+                                    if gaussian_motion_reference_images is not None
+                                    else render_target_images
+                                )
+                                current_rgb = motion_source[:, view_index].float().to(outputs_embeds.device)
                                 if current_rgb.detach().amax() > 1.5:
                                     current_rgb = current_rgb / 255.0
                                 if current_rgb.shape[-2:] != target.shape[-2:]:
@@ -2416,6 +2474,11 @@ class LingbotVlaV2Policy(PreTrainedModel):
         future_gaussian_rgb_images=None,
         gaussian_flow_targets=None,
         gaussian_flow_valid_mask=None,
+        gaussian_motion_reference_images=None,
+        gaussian_past_rgb_images=None,
+        gaussian_past_rgb_valid=None,
+        gaussian_past_depth_targets=None,
+        gaussian_past_depth_valid=None,
         **kwargs
     ) -> tuple[Tensor, dict[str, Tensor]]:
         loss_dict = {}
@@ -2459,6 +2522,11 @@ class LingbotVlaV2Policy(PreTrainedModel):
             future_gaussian_rgb_images=future_gaussian_rgb_images,
             gaussian_flow_targets=gaussian_flow_targets,
             gaussian_flow_valid_mask=gaussian_flow_valid_mask,
+            gaussian_motion_reference_images=gaussian_motion_reference_images,
+            gaussian_past_rgb_images=gaussian_past_rgb_images,
+            gaussian_past_rgb_valid=gaussian_past_rgb_valid,
+            gaussian_past_depth_targets=gaussian_past_depth_targets,
+            gaussian_past_depth_valid=gaussian_past_depth_valid,
         )
         loss_future_gaussian_depth = moe_metrics.get("gaussian_future_depth_loss", torch.zeros((), device=loss_gaussian.device, dtype=loss_gaussian.dtype))
         loss_gaussian_flow = moe_metrics.get("gaussian_flow_loss", torch.zeros((), device=loss_gaussian.device, dtype=loss_gaussian.dtype))

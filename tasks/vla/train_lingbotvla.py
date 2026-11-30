@@ -209,6 +209,7 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_flow_loss_weight: float = field(default=0.0, metadata={"help": "Gaussian 3D scene-flow supervision weight."})
     gaussian_future_prediction_horizon: int = field(default=5, metadata={"help": "Number of future rollout horizons."})
     gaussian_future_prediction_offsets: List[int] = field(default_factory=lambda: [1, 2, 3, 4, 5], metadata={"help": "Future frame offsets used by the world-model rollout."})
+    gaussian_temporal_context_offsets: List[int] = field(default_factory=lambda: [-10, -5, 0], metadata={"help": "Past/current frame offsets used by the official-style motion prior."})
     gaussian_use_velocity_future_gaussians: bool = field(default=True, metadata={"help": "Use GaussianDream velocity rollout."})
     gaussian_velocity_world_model_scale: float = field(default=2.0, metadata={"help": "Velocity field scale."})
     gaussian_use_future_depth_aux: bool = field(default=True, metadata={"help": "Enable future depth auxiliary head."})
@@ -1007,6 +1008,11 @@ def main():
                 # even when depth/video teachers are disabled.
                 pil_images = micro_batch.pop('pil_images', None)
                 render_target_images = pil_images
+                gaussian_motion_reference_images = micro_batch.pop('gaussian_motion_reference_images', None)
+                gaussian_past_rgb_images = micro_batch.pop('gaussian_past_rgb_images', None)
+                gaussian_past_rgb_valid = micro_batch.pop('gaussian_past_rgb_valid', None)
+                gaussian_past_depth_targets = micro_batch.pop('gaussian_past_depth_targets', None)
+                gaussian_past_depth_valid = micro_batch.pop('gaussian_past_depth_valid', None)
                 future_pil_images = micro_batch.pop('future_pil_images', None)
                 gaussian_flow_targets = micro_batch.pop('gaussian_flow_targets', None)
                 if gaussian_flow_targets is None:
@@ -1053,6 +1059,11 @@ def main():
                         future_video_cls_targets=future_video_cls_targets,
                         future_video_current_patch=future_video_current_dino,
                         render_target_images=render_target_images,
+                        gaussian_motion_reference_images=gaussian_motion_reference_images,
+                        gaussian_past_rgb_images=gaussian_past_rgb_images,
+                        gaussian_past_rgb_valid=gaussian_past_rgb_valid,
+                        gaussian_past_depth_targets=gaussian_past_depth_targets,
+                        gaussian_past_depth_valid=gaussian_past_depth_valid,
                         gaussian_depth_targets=gaussian_depth_targets,
                         future_gaussian_depth_targets=future_gaussian_depth_targets,
                         future_gaussian_rgb_images=future_pil_images,

@@ -113,6 +113,15 @@ class FeatureTransform:
         )
         # [SIDA--]
         self.use_future_image = use_future_image
+        # Past context frames are prepended to image delta_timestamps. The
+        # current frame is therefore at this index in the stacked image list.
+        configured_context = getattr(
+            self.model_config, "gaussian_temporal_context_offsets", (0,)
+        ) if self.model_config is not None else (0,)
+        self.past_frame_offsets = sorted(
+            int(offset) for offset in configured_context if int(offset) < 0
+        )
+        self.current_image_index = len(self.past_frame_offsets)
 
         if not disabled_image_features:
             self.image_augment = image_augment
@@ -411,6 +420,21 @@ class FeatureTransform:
 
         batch_dict = self.pad_and_concat(item, w_action)
 
+        past_rgb_images = None
+        past_rgb_valid = None
+        if self.current_image_index > 0 and batch_dict.get("past_image"):
+            past_camera_keys = list(batch_dict["past_image"].keys())
+            stacked = torch.stack(
+                [batch_dict["past_image"][key] for key in past_camera_keys], dim=1
+            )  # [P, V, C, H, W]
+            past_rgb_images = stacked.permute(1, 0, 2, 3, 4).contiguous()  # [V, P, C, H, W]
+            past_rgb_valid = torch.ones(
+                (stacked.shape[1], stacked.shape[0]), dtype=torch.bool
+            )  # [V, P]
+            pad_map = batch_dict.get("past_image_is_pad", {})
+            for key_idx, key in enumerate(past_camera_keys):
+                if key in pad_map and pad_map[key].numel() >= self.current_image_index:
+                    past_rgb_valid[key_idx] = ~pad_map[key][:self.current_image_index].to(torch.bool)
         state = prepare_state(batch_dict, self.model_config.max_state_dim) 
         actions = prepare_action(batch_dict, self.model_config.max_action_dim)
         return_image_grid_thw = getattr(self.model_config, "return_image_grid_thw", False)
@@ -421,6 +445,7 @@ class FeatureTransform:
                 pil_images,
                 image_grid_thw,
                 image_augment_params,
+                raw_pil_images,
             ) = prepare_images(
                 self.processor.image_processor,
                 batch_dict,
@@ -429,21 +454,36 @@ class FeatureTransform:
                 use_depth_align=self.need_raw_rgb,
                 return_image_grid_thw=return_image_grid_thw,
                 return_augment_params=True,
+                return_raw_images=True,
             )
             if self.use_future_image and len(batch_dict.get("future_image", {})) > 0:
-                future_obs = {**batch_dict, "image": batch_dict["future_image"]}
-                future_images, _, future_pil_images, _ = prepare_images(
-                    self.processor.image_processor, future_obs,
-                    image_keys=self.feature_config.images,
-                    train=self.image_augment and not policy_eval,
-                    use_depth_align=self.need_raw_rgb,
-                    return_image_grid_thw=False,
-                    augment_params=image_augment_params,
-                )
+                future_image_keys = list(batch_dict["future_image"].keys())
+                future_frames = next(iter(batch_dict["future_image"].values())).shape[0]
+                future_pil_frames = []
+                for future_idx in range(future_frames):
+                    future_obs = {
+                        **batch_dict,
+                        "image": {
+                            key: batch_dict["future_image"][key][future_idx]
+                            for key in future_image_keys
+                        },
+                    }
+                    _, _, future_pil, _ = prepare_images(
+                        self.processor.image_processor, future_obs,
+                        image_keys=self.feature_config.images,
+                        train=self.image_augment and not policy_eval,
+                        use_depth_align=self.need_raw_rgb,
+                        return_image_grid_thw=False,
+                        augment_params=image_augment_params,
+                    )
+                    if torch.is_tensor(future_pil):
+                        future_pil_frames.append(future_pil)
+                future_pil_images = torch.stack(future_pil_frames, dim=0) if future_pil_frames else None
             else:
-                future_images, future_pil_images = None, None
+                future_pil_images = None
         else:
             images, img_masks, pil_images, image_grid_thw = [], [], [], None
+            raw_pil_images = None
             future_images, future_pil_images = None, None
 
         merge_size = getattr(self.processor.image_processor, "merge_size", 2)
@@ -493,6 +533,10 @@ class FeatureTransform:
             batch_dict['gaussian_depth_targets'] = item['gaussian_depth_targets']
         if 'future_gaussian_depth_targets' in item:
             batch_dict['future_gaussian_depth_targets'] = item['future_gaussian_depth_targets']
+        if 'gaussian_past_depth_targets' in item:
+            batch_dict['gaussian_past_depth_targets'] = item['gaussian_past_depth_targets']
+        if 'gaussian_past_depth_valid' in item:
+            batch_dict['gaussian_past_depth_valid'] = item['gaussian_past_depth_valid']
         for flow_key in ('flow_3d', 'flow_valid_mask', 'future_flow_3d', 'future_flow_valid_mask',
                          'gaussian_flow_targets', 'gaussian_flow_valid_mask'):
             if flow_key in item:
@@ -503,6 +547,12 @@ class FeatureTransform:
 
         if self.need_raw_rgb:
             batch_dict['pil_images'] = pil_images
+            if raw_pil_images is not None:
+                batch_dict['gaussian_motion_reference_images'] = raw_pil_images
+            if past_rgb_images is not None:
+                batch_dict['gaussian_past_rgb_images'] = past_rgb_images
+            if past_rgb_valid is not None:
+                batch_dict['gaussian_past_rgb_valid'] = past_rgb_valid
             if self.use_future_image:
                 #assert future_pil_images is not None and future_pil_images is not []:
                 batch_dict['future_pil_images'] = future_pil_images
@@ -566,6 +616,8 @@ class FeatureTransform:
 
     def pad_and_concat(self, item, w_action = True):
         images = {}
+        past_images = {}
+        past_image_is_pad = {}
         future_images = {}
 
         def _to_uint8(img):
@@ -589,8 +641,17 @@ class FeatureTransform:
                 if not self.use_future_image:
                     images[image_key] = _to_uint8(item[image_key])
                 else:
-                    images[image_key] = _to_uint8(item[image_key][0])
-                    future_images[image_key] = _to_uint8(item[image_key][1:])
+                    frames = _to_uint8(item[image_key])
+                    current_idx = self.current_image_index
+                    images[image_key] = frames[current_idx]
+                    if current_idx > 0:
+                        past_images[image_key] = frames[:current_idx]
+                        pad_key = f"{image_key}_is_pad"
+                        if pad_key in item and item[pad_key].numel() >= current_idx:
+                            past_image_is_pad[image_key] = item[pad_key][:current_idx].to(torch.bool)
+                        else:
+                            past_image_is_pad[image_key] = torch.zeros(current_idx, dtype=torch.bool)
+                    future_images[image_key] = frames[current_idx + 1:]
 
         actions, action_joints_pad = [], []
         states, state_joints_pad = [], []
@@ -633,6 +694,8 @@ class FeatureTransform:
 
         batch_dict =  {
             "image": images,
+            "past_image": past_images,
+            "past_image_is_pad": past_image_is_pad,
             "future_image": future_images,
             "state": state,
             "action": action,

@@ -285,6 +285,7 @@ def prepare_images(
     return_image_grid_thw=False,
     augment_params=None,
     return_augment_params=False,
+    return_raw_images=False,
 ):
     """Normalize, resize, and pad images and stack them into a tensor.
 
@@ -311,10 +312,14 @@ def prepare_images(
     if use_depth_align:
         pil_images = []
         pil_image_dict = {}
+        raw_pil_images = []
+        raw_image_dict = {}
 
     for key in observation["image"]:
         img = observation["image"][key]
         assert img.ndim == 3, f"Expected 3D image, got {img.shape}"
+        if use_depth_align:
+            raw_image_dict[key] = img.cpu().numpy()
         if train:
             if augment_params is None:
                 augment_params = sample_visual_augmentation_params(img)
@@ -346,17 +351,20 @@ def prepare_images(
             if use_depth_align:
                 pil_img = pil_image_dict[key]
                 pil_images.append(pil_img)
+                raw_pil_images.append(raw_image_dict[key])
         else:
             # zero padding
             img = image_dict[list(image_dict.keys())[0]]
             if use_depth_align:
                 pil_img = pil_image_dict[list(pil_image_dict.keys())[0]]
+                raw_pil_images.append(raw_image_dict[list(raw_image_dict.keys())[0]])
             if isinstance(img, torch.Tensor):
                 img = torch.full_like(img, fill_value=-1.0) # paligemma [-1,1], now Qwen3vl
             else:
                 img = np.zeros_like(img) # Qwen2.5vl
                 if use_depth_align:
                     pil_img = np.zeros_like(pil_img)
+                    raw_pil_images.append(np.zeros_like(raw_pil_images[-1]))
             images.append(img)
             if return_image_grid_thw:
                 image_grid_thw_list.append(image_grid_thw_dict.get(list(image_dict.keys())[0], None))
@@ -376,8 +384,10 @@ def prepare_images(
         # pil_images = np.concatenate(pil_images, axis=1)
         # print(pil_images.shape)#(224, 672, 3)
         pil_images = torch.from_numpy(np.stack(pil_images, axis=0))  # (n, c, h, w)
+        raw_pil_images = torch.from_numpy(np.stack(raw_pil_images, axis=0)) if return_raw_images else None
     else:
         pil_images = []
+        raw_pil_images = None
 
     if return_image_grid_thw:
         image_grid_thw = []
@@ -391,8 +401,12 @@ def prepare_images(
     else:
         image_grid_thw = None
     
+    if return_augment_params and return_raw_images:
+        return images, img_masks, pil_images, image_grid_thw, augment_params, raw_pil_images
     if return_augment_params:
         return images, img_masks, pil_images, image_grid_thw, augment_params
+    if return_raw_images:
+        return images, img_masks, pil_images, image_grid_thw, raw_pil_images
     return images, img_masks, pil_images, image_grid_thw
 
 def prepare_state(observation: dict[str, Tensor], max_state_dim):

@@ -158,6 +158,7 @@ train:
   gaussian_flow_loss_weight: 15.0
   gaussian_future_prediction_horizon: 5
   gaussian_future_prediction_offsets: [1, 2, 3, 4, 5]
+  gaussian_temporal_context_offsets: [-10, -5, 0]
   gaussian_use_velocity_future_gaussians: true
   gaussian_velocity_world_model_scale: 2.0
   gaussian_use_future_depth_aux: true

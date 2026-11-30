@@ -289,7 +289,12 @@ class VLADataset(Dataset):
                 key.rsplit('.', 1)[-1] for key in self.feature_transform.feature_config.images
             ]
             self._depth_image_hw = tuple(image_size)
-            self.feature_transform.feature_to_keep.update({"gaussian_depth_targets", "future_gaussian_depth_targets"})
+            self.feature_transform.feature_to_keep.update({
+                "gaussian_depth_targets",
+                "future_gaussian_depth_targets",
+                "gaussian_past_depth_targets",
+                "gaussian_past_depth_valid",
+            })
         # [SIDA--]
 
         self.return_item = return_item
@@ -324,12 +329,18 @@ class VLADataset(Dataset):
 
         fps = self.dataset_meta.fps
         if self.use_future_image:
-            configured = getattr(self.model_config, "gaussian_future_prediction_offsets", None)
+            configured = getattr(self.config, "gaussian_future_prediction_offsets", None)
             if configured is None:
-                horizon = int(getattr(self.model_config, "gaussian_future_prediction_horizon", 5))
+                horizon = int(getattr(self.config, "gaussian_future_prediction_horizon", 5))
                 configured = tuple(range(1, max(1, horizon) + 1))
+            context = getattr(self.config, "gaussian_temporal_context_offsets", (0,))
+            past_offsets = sorted(int(offset) for offset in context if int(offset) < 0)
             step = (self.chunk_size - 1) / fps
-            offsets = [0.0] + [step * int(offset) for offset in configured if int(offset) > 0]
+            offsets = (
+                [past / fps for past in past_offsets]
+                + [0.0]
+                + [step * int(offset) for offset in configured if int(offset) > 0]
+            )
             return {cam: offsets for cam in self.feature_transform.org_features['images']}
         else:
             return {}
@@ -393,9 +404,9 @@ class VLADataset(Dataset):
                     align_corners=False,
                 ).squeeze(1)
             raw_item["gaussian_depth_targets"] = depths.unsqueeze(1)
-            configured_offsets = getattr(self.model_config, "gaussian_future_prediction_offsets", None)
+            configured_offsets = getattr(self.config, "gaussian_future_prediction_offsets", None)
             if configured_offsets is None:
-                horizon = int(getattr(self.model_config, "gaussian_future_prediction_horizon", 5))
+                horizon = int(getattr(self.config, "gaussian_future_prediction_horizon", 5))
                 configured_offsets = tuple(range(1, max(1, horizon) + 1))
             offsets = [int(offset) for offset in configured_offsets if int(offset) > 0]
             if not offsets:
@@ -421,6 +432,33 @@ class VLADataset(Dataset):
                         align_corners=False,
                     ).reshape(future_depths.shape[0], future_depths.shape[1], *self._depth_image_hw)
                 raw_item["future_gaussian_depth_targets"] = future_depths.unsqueeze(2)
+
+            context_offsets = getattr(self.config, "gaussian_temporal_context_offsets", (0,))
+            past_offsets = sorted(int(offset) for offset in context_offsets if int(offset) < 0)
+            if past_offsets:
+                past_depths = []
+                past_depth_valid = []
+                for offset in past_offsets:
+                    past_frame = frame_index + offset
+                    if past_frame < 0:
+                        past_depths.append(torch.zeros_like(depths))
+                        past_depth_valid.append(torch.zeros(len(self._depth_camera_names), dtype=torch.bool))
+                        continue
+                    past_depths.append(torch.from_numpy(np.stack([
+                        self.depth_metadata_index.for_frame(episode_index, past_frame, camera_name)
+                        for camera_name in self._depth_camera_names
+                    ])).float())
+                    past_depth_valid.append(torch.ones(len(self._depth_camera_names), dtype=torch.bool))
+                past_depths = torch.stack(past_depths, dim=0)
+                if past_depths.shape[-2:] != self._depth_image_hw:
+                    past_depths = F.interpolate(
+                        past_depths.reshape(-1, 1, *past_depths.shape[-2:]),
+                        size=self._depth_image_hw,
+                        mode="bilinear",
+                        align_corners=False,
+                    ).reshape(past_depths.shape[0], past_depths.shape[1], *self._depth_image_hw)
+                raw_item["gaussian_past_depth_targets"] = past_depths.unsqueeze(2)
+                raw_item["gaussian_past_depth_valid"] = torch.stack(past_depth_valid, dim=0)
         # [SIDA--]
         # [SIDA++] offline pseudo 3D scene-flow targets (t -> t+future_stride)
         if self.flow_metadata_index is not None:

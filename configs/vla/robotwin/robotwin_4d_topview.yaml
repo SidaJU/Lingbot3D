@@ -166,8 +166,14 @@ train:
   gaussian_future_render_loss_weight: 0.2
   gaussian_future_motion_loss_gain: 2.0
   gaussian_future_motion_rgb_threshold: 0.03
+  gaussian_future_motion_depth_threshold: 0.01
+  gaussian_future_motion_depth_weight: 0.5
   gaussian_future_motion_blur_kernel: 9
+  gaussian_future_motion_min_weight: 0.35
+  gaussian_future_motion_max_weight: 4.0
   gaussian_future_horizon_loss_decay: 1.0
+  gaussian_future_horizon_curriculum_steps: 5000
+  gaussian_future_horizon_early_min_weight: 0.2
   gaussian_flow_loss_type: mse
   gaussian_flow_first_horizon_only: false
   gaussian_flow_channel_weights: [1.0, 1.0, 2.0]
@@ -203,8 +209,8 @@ train:
   # Decoder emits 8*sigmoid(depth_logits); keep the loss range identical.
   gaussian_depth_min: 0.05
   gaussian_depth_max: 8.0
-  # DA2 sidecars store relative disparity (near=large); convert to metric depth.
-  gaussian_depth_target_is_disparity: true
+  # Official GaussianDream uses raw Depth Anything V2 output as the depth target.
+  gaussian_depth_target_is_disparity: false
   gaussian_depth_target_metric_max: 8.0
   gaussian_depth_target_disparity_offset: 1.0
   gaussian_depth_scale_align: false

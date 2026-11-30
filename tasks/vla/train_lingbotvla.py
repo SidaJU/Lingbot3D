@@ -215,10 +215,16 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_future_depth_aux_downsample: int = field(default=2, metadata={"help": "Future depth auxiliary downsample."})
     gaussian_future_depth_aux_loss_weight: float = field(default=0.02, metadata={"help": "Official future depth auxiliary loss weight."})
     gaussian_future_render_loss_weight: float = field(default=0.2, metadata={"help": "Future rendered-frame loss weight."})
-    gaussian_future_motion_loss_gain: float = field(default=2.0, metadata={"help": "Motion-aware future render loss gain."})
+    gaussian_future_motion_loss_gain: float = field(default=2.0, metadata={"help": "Motion-aware render loss gain."})
     gaussian_future_motion_rgb_threshold: float = field(default=0.03, metadata={"help": "RGB motion threshold."})
+    gaussian_future_motion_depth_threshold: float = field(default=0.01, metadata={"help": "Depth motion threshold."})
+    gaussian_future_motion_depth_weight: float = field(default=0.5, metadata={"help": "Depth motion weight in M_attn."})
     gaussian_future_motion_blur_kernel: int = field(default=9, metadata={"help": "Motion weight blur kernel."})
+    gaussian_future_motion_min_weight: float = field(default=0.35, metadata={"help": "Minimum M_attn weight."})
+    gaussian_future_motion_max_weight: float = field(default=4.0, metadata={"help": "Maximum M_attn weight."})
     gaussian_future_horizon_loss_decay: float = field(default=1.0, metadata={"help": "Future horizon loss decay."})
+    gaussian_future_horizon_curriculum_steps: int = field(default=5000, metadata={"help": "Official horizon-weight annealing length."})
+    gaussian_future_horizon_early_min_weight: float = field(default=0.2, metadata={"help": "Official early weight for the last horizon."})
     gaussian_world_loss_multiplier: float = field(default=1.0, metadata={"help": "Multiplier applied to all world-model losses."})
     gaussian_flow_loss_type: str = field(default="mse", metadata={"help": "3D flow loss type."})
     gaussian_flow_first_horizon_only: bool = field(default=False, metadata={"help": "Supervise only the first future horizon."})
@@ -248,8 +254,8 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_depth_min: float = field(default=0.05, metadata={"help": "Minimum depth used by the depth loss."})
     gaussian_depth_max: float = field(default=8.0, metadata={"help": "Maximum depth used by the depth loss."})
     gaussian_depth_target_is_disparity: bool = field(
-        default=True,
-        metadata={"help": "DA2 sidecar stores disparity-like depth; invert to metric depth before L1."},
+        default=False,
+        metadata={"help": "Use the official raw DA2 depth output as the Gaussian depth target."},
     )
     gaussian_depth_target_metric_max: float = field(
         default=8.0,

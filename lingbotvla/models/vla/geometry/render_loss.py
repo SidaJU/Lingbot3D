@@ -116,6 +116,72 @@ def _ssim_map(prediction: torch.Tensor, target: torch.Tensor, window_size: int =
     return torch.clamp((1.0 - ssim_map) / 2.0, 0.0, 1.0).mean(1, keepdim=True)
 
 
+def build_motion_weight_map(
+    current_rgb: Tensor | None,
+    future_rgb: Tensor,
+    current_depth: Tensor | None = None,
+    future_depth: Tensor | None = None,
+    *,
+    gain: float = 2.0,
+    rgb_threshold: float = 0.03,
+    depth_threshold: float = 0.01,
+    depth_weight: float = 0.5,
+    blur_kernel: int = 9,
+    min_weight: float = 0.35,
+    max_weight: float = 4.0,
+) -> Tensor | None:
+    """Build GaussianDream-style per-pixel render weights [B, H, W].
+
+    The map highlights regions that change between the reference and target
+    observations. It combines thresholded RGB differences with optional depth
+    differences, blurs and normalizes the signal, then maps it to
+    ``[min_weight, max_weight]``. This is the pixel-level ``M_attn`` used by
+    GaussianDream; it is distinct from the token-level temporal MTA module.
+    """
+    if current_rgb is None:
+        return None
+
+    future = future_rgb.float().detach()
+    current = current_rgb.float().detach()
+    if current.shape[-2:] != future.shape[-2:]:
+        current = F.interpolate(current, size=future.shape[-2:], mode="bilinear", align_corners=False)
+
+    motion_rgb = (future - current).abs().mean(dim=1, keepdim=True)
+    motion_rgb = torch.relu(motion_rgb - float(rgb_threshold))
+
+    motion_depth = torch.zeros_like(motion_rgb)
+    if current_depth is not None and future_depth is not None:
+        current_d = current_depth.float().detach()
+        future_d = future_depth.float().detach()
+        if current_d.ndim == 3:
+            current_d = current_d.unsqueeze(1)
+        if future_d.ndim == 3:
+            future_d = future_d.unsqueeze(1)
+        if current_d.ndim != 4 or future_d.ndim != 4:
+            raise ValueError(
+                f"motion depth maps must be [B,H,W] or [B,1,H,W], "
+                f"got {tuple(current_d.shape)} and {tuple(future_d.shape)}"
+            )
+        current_d = current_d[:, :1]
+        future_d = future_d[:, :1]
+        if current_d.shape[-2:] != future.shape[-2:]:
+            current_d = F.interpolate(current_d, size=future.shape[-2:], mode="bilinear", align_corners=False)
+        if future_d.shape[-2:] != future.shape[-2:]:
+            future_d = F.interpolate(future_d, size=future.shape[-2:], mode="bilinear", align_corners=False)
+        motion_depth = torch.relu((future_d - current_d).abs() - float(depth_threshold))
+
+    motion = motion_rgb + float(depth_weight) * motion_depth
+    kernel = max(1, int(blur_kernel))
+    if kernel % 2 == 0:
+        kernel += 1
+    if kernel > 1:
+        motion = F.avg_pool2d(motion, kernel_size=kernel, stride=1, padding=kernel // 2)
+    motion = motion / motion.mean(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
+
+    weights = 1.0 + float(gain) * motion
+    return torch.clamp(weights, min=float(min_weight), max=float(max_weight)).squeeze(1)
+
+
 def compute_rgb_render_loss(
     rendered_rgb: torch.Tensor,
     target_rgb: torch.Tensor,

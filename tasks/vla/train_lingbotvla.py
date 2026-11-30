@@ -258,8 +258,8 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_depth_min: float = field(default=0.05, metadata={"help": "Minimum depth used by the depth loss."})
     gaussian_depth_max: float = field(default=8.0, metadata={"help": "Maximum depth used by the depth loss."})
     gaussian_depth_target_is_disparity: bool = field(
-        default=True,
-        metadata={"help": "Convert DA2 disparity to metric-like depth before Gaussian depth L1."},
+        default=False,
+        metadata={"help": "Convert DA2 disparity to metric-like depth before Gaussian depth L1; disabled to match official raw-DA2 L1."},
     )
     gaussian_depth_target_metric_max: float = field(
         default=8.0,
@@ -1067,7 +1067,11 @@ def main():
                         gaussian_past_depth_valid=gaussian_past_depth_valid,
                         gaussian_depth_targets=gaussian_depth_targets,
                         future_gaussian_depth_targets=future_gaussian_depth_targets,
-                        future_gaussian_rgb_images=future_pil_images,
+                        future_gaussian_rgb_images=(
+                            future_pil_images[:, :, :1]
+                            if future_pil_images is not None and future_pil_images.ndim == 6
+                            else future_pil_images
+                        ),
                         gaussian_flow_targets=gaussian_flow_targets,
                         gaussian_flow_valid_mask=gaussian_flow_valid_mask,
                     )

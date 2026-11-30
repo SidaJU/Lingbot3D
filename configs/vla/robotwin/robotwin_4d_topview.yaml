@@ -60,7 +60,7 @@ train:
   data_parallel_mode: fsdp2
   enable_full_shard: false
   module_fsdp_enable: true
-  use_compile: true
+  use_compile: false
   use_wandb: false
   rmpad: false
   rmpad_with_pos_ids: false
@@ -84,6 +84,7 @@ train:
   enable_fp32: true
   enable_resume: true
   align_params:
+    enable_depth_align: false
     mode: 'query'
     num_task_tokens: 8
     depth_loss_weight: 0.004
@@ -199,8 +200,6 @@ train:
   # the ordered camera list above: top, left wrist, right wrist.
   gaussian_render_views:
     - camera_top
-    - camera_wrist_left
-    - camera_wrist_right
   gaussian_scale_reg_weight: 0.001
   gaussian_opacity_reg_weight: 0.01
   gaussian_edge_smooth_weight: 0.01
@@ -215,8 +214,9 @@ train:
   # Decoder emits 8*sigmoid(depth_logits); keep the loss range identical.
   gaussian_depth_min: 0.05
   gaussian_depth_max: 8.0
-  # DA2 raw output is disparity-like (near=large), while decoder depth is z (near=small).
-  gaussian_depth_target_is_disparity: true
+  # Official GaussianDream supervises the 8*sigmoid decoder depth directly
+  # with the raw DA2 output, which is also near-large/far-small.
+  gaussian_depth_target_is_disparity: false
   gaussian_depth_target_metric_max: 8.0
   gaussian_depth_target_disparity_offset: 1.0
   gaussian_depth_scale_align: false

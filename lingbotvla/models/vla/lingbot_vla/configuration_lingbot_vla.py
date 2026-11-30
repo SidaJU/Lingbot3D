@@ -151,7 +151,7 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_depth_conf_threshold: float = 0.5,
         gaussian_depth_min: float = 0.05,
         gaussian_depth_max: float = 8.0,
-        gaussian_depth_target_is_disparity: bool = True,
+        gaussian_depth_target_is_disparity: bool = False,
         gaussian_depth_target_metric_max: float = 8.0,
         gaussian_depth_target_disparity_offset: float = 1.0,
         gaussian_depth_scale_align: bool = False,

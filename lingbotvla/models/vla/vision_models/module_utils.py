@@ -350,6 +350,9 @@ def get_video_target(video_teacher, pil_images, future_pil_images, config, effec
         raise ValueError("future-video alignment requires use_patch_loss or use_cls_loss to be enabled.")
     if pil_images is None or future_pil_images is None:
         raise ValueError("future-video distillation requires pil_images and future_pil_images.")
+    if future_pil_images.ndim == 6:
+        # [B,T,V,C,H,W] -> use view 0 for the VLM video teacher.
+        future_pil_images = future_pil_images[:, :, 0]
     input_size = int(_cfg_get(video_cfg, "input_size", 256))
     use_warmup_frame = bool(_cfg_get(video_cfg, "use_warmup_frame", False))
     num_future_frames = int(_cfg_get(video_cfg, "num_future_frames", 1))
@@ -426,6 +429,10 @@ def get_video_target(video_teacher, pil_images, future_pil_images, config, effec
 def get_depth_target(model_type, depth_model, pil_images):
     if model_type != 'MoRGBD':
         raise ValueError(f"Only Lingbot-Depth depth targets are supported, got {model_type!r}.")
+    if pil_images.ndim == 6:
+        # World-model batches keep future RGB as [B,T,V,C,H,W] for Gaussian
+        # multi-view rendering. The VLM depth teacher only consumes one view.
+        pil_images = pil_images[:, :, 0]
     pil_images = pil_images[:, :1, :, :, :]
     images = einops.rearrange(pil_images, 'b n c h w -> (b n) c h w', n=1).contiguous().float()
 

@@ -761,9 +761,10 @@ class FlowMatchingV2(FlowMatchingV1):
             if tap_frames <= 0:
                 raise RuntimeError("VGGT MTA taps contain no temporal frames")
             layer_features = [current_taps[key][:, :tap_frames] for key in keys]
+            batch_size = layer_features[0].shape[0]
             query = self.gaussian_future_query_tokens.to(
                 device=gaussian_3d_tokens.device, dtype=gaussian_3d_tokens.dtype
-            )
+            ).expand(batch_size, -1, -1)
             motion_query = self.gaussian_future_query_to_mta(query).unsqueeze(1).expand(
                 -1, tap_frames, -1, -1
             )

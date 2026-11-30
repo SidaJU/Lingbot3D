@@ -266,26 +266,19 @@ def da2_disparity_to_metric_depth(
     max_depth: float = 8.0,
     disparity_offset: float = 1.0,
 ) -> torch.Tensor:
-    """Convert Depth Anything V2 relative/disparity output to metric depth.
+    """Convert DA2 near-large output to a near-small metric-like target.
 
-    DA2 raw output is disparity-like: near pixels have larger values. The
-    Gaussian decoder predicts metric depth used for backprojection, where near
-    pixels have smaller values. Inverting and scaling by ``max_depth`` puts the
-    target in the same monotonic space as the prediction, which is required by
-    the official linear L1 depth loss.
+    Official GaussianDream does not use this conversion: it stores raw DA2
+    depth and applies L1 directly against the decoder's ``8*sigmoid`` output.
+    The conversion here is an optional non-official compatibility mode for
+    users who require a camera-z-like near-small convention.
 
-    DA2 raw output is disparity-like (near pixels have larger values), while
-    GaussianDream's decoder uses camera-space z/depth for backprojection
-    (near pixels have smaller values). Applying L1 directly to raw DA2 output
-    would therefore supervise the opposite geometry. This inversion is kept as
-    an explicit compatibility option because the official script stores raw
-    DA2 predictions, but geometry-consistent training must enable it.
-
-    The conversion is deterministic and elementwise. A positive
+    DA2 raw output is near-large/far-small. This helper applies an elementwise
+    inverse so that near pixels become smaller targets. A positive
     ``disparity_offset`` keeps the inverse finite and spreads low-disparity
     background values instead of hard-clamping every ``disp <= 1`` pixel to the
     same ``max_depth`` plateau. The final clamp to ``[min_depth, max_depth]``
-    only enforces the Gaussian decoder output range.
+    enforces the decoder output range.
     """
     if max_depth <= min_depth:
         raise ValueError(f"max_depth must exceed min_depth, got {min_depth} and {max_depth}")

@@ -357,7 +357,8 @@ class VGGTFeatureEncoder(nn.Module):
             if side * side != n:
                 continue
             b, v = pair.shape[:2]
-            pair = self.mta_pair_input_projs[idx](pair).reshape(b*v, side, side, 512).permute(0,3,1,2)
+            proj = self.mta_pair_input_projs[idx]
+            pair = proj(pair.to(dtype=proj.weight.dtype)).reshape(b*v, side, side, 512).permute(0,3,1,2)
             pair = self.mta_layer_pool(pair).flatten(2).transpose(1,2).reshape(b,v,1024,512)
             self.last_mta_features[hi] = self.mta_layer_projs[idx](pair)
         features = token_layers[-1]

@@ -44,6 +44,7 @@ class FlowSidecarIndex:
         if manifest.get("format") != FLOW_MANIFEST_FORMAT:
             raise ValueError(f"unsupported flow manifest format in {manifest_path}")
         self.future_stride = int(manifest.get("future_stride", 49))
+        self.future_horizon = max(1, int(manifest.get("future_horizon", 1)))
         entries = manifest.get("episodes")
         if not isinstance(entries, list):
             raise ValueError(f"flow manifest has no episode list: {manifest_path}")
@@ -82,9 +83,95 @@ class FlowSidecarIndex:
                 self._cache.popitem(last=False)
             return result
 
+    @staticmethod
+    def _bilinear_sample_field(field: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        height, width = field.shape[:2]
+        x0 = np.floor(xs).astype(np.int32)
+        y0 = np.floor(ys).astype(np.int32)
+        x1 = x0 + 1
+        y1 = y0 + 1
+        wx = xs - x0.astype(np.float32)
+        wy = ys - y0.astype(np.float32)
+        x0c = np.clip(x0, 0, width - 1)
+        x1c = np.clip(x1, 0, width - 1)
+        y0c = np.clip(y0, 0, height - 1)
+        y1c = np.clip(y1, 0, height - 1)
+        wa = (1.0 - wx) * (1.0 - wy)
+        wb = (1.0 - wx) * wy
+        wc = wx * (1.0 - wy)
+        wd = wx * wy
+        return (
+            wa[..., None] * field[y0c, x0c]
+            + wb[..., None] * field[y1c, x0c]
+            + wc[..., None] * field[y0c, x1c]
+            + wd[..., None] * field[y1c, x1c]
+        ).astype(np.float32)
+
+    @staticmethod
+    def _sample_mask(mask: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        height, width = mask.shape
+        in_bounds = (xs >= 0.0) & (xs <= width - 1) & (ys >= 0.0) & (ys <= height - 1)
+        xi = np.clip(np.rint(xs).astype(np.int32), 0, width - 1)
+        yi = np.clip(np.rint(ys).astype(np.int32), 0, height - 1)
+        sampled = np.zeros_like(mask, dtype=np.bool_)
+        sampled[in_bounds] = mask[yi[in_bounds], xi[in_bounds]]
+        return sampled
+
+    def _compose_pairwise_anchor_flow(
+        self,
+        flow_2d: np.ndarray,
+        flow_3d: np.ndarray,
+        valid_mask: np.ndarray,
+        frame_index: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compose official pairwise t→t+1 fields into anchor t→t+h fields."""
+        height, width = flow_3d.shape[1:3]
+        targets = np.zeros((self.future_horizon, height, width, 3), dtype=np.float32)
+        masks = np.zeros((self.future_horizon, height, width), dtype=np.bool_)
+        if frame_index >= flow_3d.shape[0]:
+            return targets, masks
+        grid_x, grid_y = np.meshgrid(
+            np.arange(width, dtype=np.float32),
+            np.arange(height, dtype=np.float32),
+            indexing="xy",
+        )
+        track_x, track_y = grid_x.copy(), grid_y.copy()
+        accumulated = np.zeros((height, width, 3), dtype=np.float32)
+        trajectory_valid = np.ones((height, width), dtype=np.bool_)
+        max_horizon = min(self.future_horizon, flow_3d.shape[0] - frame_index)
+        for horizon_idx in range(max_horizon):
+            step_index = frame_index + horizon_idx
+            step_flow_2d = self._bilinear_sample_field(flow_2d[step_index], track_x, track_y)
+            step_flow_3d = self._bilinear_sample_field(flow_3d[step_index], track_x, track_y)
+            step_valid = self._sample_mask(valid_mask[step_index], track_x, track_y)
+            step_flow_2d = np.where(step_valid[..., None], step_flow_2d, 0.0)
+            step_flow_3d = np.where(step_valid[..., None], step_flow_3d, 0.0)
+            accumulated += step_flow_3d
+            trajectory_valid &= step_valid
+            targets[horizon_idx] = np.where(trajectory_valid[..., None], accumulated, 0.0)
+            masks[horizon_idx] = trajectory_valid
+            track_x += step_flow_2d[..., 0]
+            track_y += step_flow_2d[..., 1]
+        return targets, masks
+
     def for_frame(self, episode_index: int, frame_index: int) -> tuple[np.ndarray, np.ndarray]:
         episode = self._load_episode(int(episode_index))
         fi = int(frame_index)
         if fi < 0 or fi >= len(episode["flow_3d"]):
             raise IndexError(f"frame_index={fi} outside flow sidecar of length {len(episode['flow_3d'])}")
-        return episode["flow_3d"][fi], episode["valid_mask"][fi]
+        flow_3d = episode["flow_3d"]
+        valid_mask = episode["valid_mask"]
+        # Official GaussianDream sidecars store pairwise fields as [T,H,W,C]
+        # and compose them at load time. Newer RobotWin sidecars may already
+        # contain [T,Horizon,H,W,C] anchor fields; preserve those directly.
+        if flow_3d.ndim == 4:
+            flow, valid = self._compose_pairwise_anchor_flow(
+                episode["flow_2d"], flow_3d, valid_mask, fi
+            )
+            return flow, valid
+        flow = flow_3d[fi]
+        valid = valid_mask[fi]
+        if flow.ndim == 3:
+            flow = flow[None]
+            valid = valid[None]
+        return flow.astype(np.float32, copy=False), valid.astype(np.bool_, copy=False)

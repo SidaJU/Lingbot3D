@@ -156,13 +156,23 @@ train:
   gaussian_mta_layers: 3
   gaussian_future_depth_loss_weight: 0.05
   gaussian_flow_loss_weight: 15.0
-  gaussian_future_prediction_horizon: 1
+  gaussian_future_prediction_horizon: 5
+  gaussian_future_prediction_offsets: [1, 2, 3, 4, 5]
   gaussian_use_velocity_future_gaussians: true
   gaussian_velocity_world_model_scale: 2.0
   gaussian_use_future_depth_aux: true
   gaussian_future_depth_aux_downsample: 2
-  gaussian_future_render_loss_weight: 0.1
+  gaussian_future_depth_aux_loss_weight: 0.02
+  gaussian_future_render_loss_weight: 0.2
+  gaussian_future_motion_loss_gain: 2.0
+  gaussian_future_motion_rgb_threshold: 0.03
+  gaussian_future_motion_blur_kernel: 9
   gaussian_future_horizon_loss_decay: 1.0
+  gaussian_flow_loss_type: mse
+  gaussian_flow_first_horizon_only: false
+  gaussian_flow_channel_weights: [1.0, 1.0, 2.0]
+  gaussian_flow_horizon_weights: [1.0, 1.0, 1.0, 1.0, 1.0]
+  gaussian_slot_transform_reg_weight: 0.001
   gaussian_vggt_output_grid: 32
   gaussian_output_grid_size: 256
   gaussian_adapter_dim: 512
@@ -180,8 +190,9 @@ train:
   gaussian_render_views:
     - camera_top
   gaussian_scale_reg_weight: 0.001
-  gaussian_opacity_reg_weight: 0.01
+  gaussian_opacity_reg_weight: 0.001
   gaussian_edge_smooth_weight: 0.01
+  gaussian_sh_dc_reg_weight: 0.01
   # GaussianDream-style offline DA2 depth target; VGGT depth head is disabled.
   gaussian_use_vggt_depth_target: false
   gaussian_use_offline_depth_target: true

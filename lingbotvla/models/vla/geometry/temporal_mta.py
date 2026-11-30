@@ -171,12 +171,23 @@ class MotionAwareTemporalEncoder(nn.Module):
         return current_motion
 
 
-def flow_supervision_loss(pred_flow: Tensor, target_flow: Tensor, valid_mask: Tensor | None = None, channel_weights=(1.,1.)) -> Tensor:
+def flow_supervision_loss(
+    pred_flow: Tensor,
+    target_flow: Tensor,
+    valid_mask: Tensor | None = None,
+    channel_weights=(1.0, 1.0, 1.0),
+    loss_type: str = "mse",
+) -> Tensor:
     if pred_flow.shape != target_flow.shape:
         raise ValueError(f"flow shape mismatch: {tuple(pred_flow.shape)} vs {tuple(target_flow.shape)}")
-    diff=(pred_flow.float()-target_flow.float()).abs()
+    if loss_type.lower() == "mse":
+        diff = (pred_flow.float() - target_flow.float()).pow(2)
+    else:
+        diff = F.smooth_l1_loss(pred_flow.float(), target_flow.float(), reduction="none")
     if diff.shape[-1] == len(channel_weights): diff=diff*pred_flow.new_tensor(channel_weights)
     if valid_mask is not None:
+        if valid_mask.ndim == 3 and diff.ndim == 3:
+            valid_mask = valid_mask.reshape(valid_mask.shape[0], -1)
         while valid_mask.ndim < diff.ndim: valid_mask=valid_mask.unsqueeze(-1)
         mask=valid_mask.to(diff.dtype)
         return (diff*mask).sum()/mask.sum().clamp_min(1.)/diff.shape[-1]

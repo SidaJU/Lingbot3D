@@ -491,6 +491,8 @@ class FeatureTransform:
                 batch_dict[camera_key] = item[camera_key]
         if 'gaussian_depth_targets' in item:
             batch_dict['gaussian_depth_targets'] = item['gaussian_depth_targets']
+        if 'future_gaussian_depth_targets' in item:
+            batch_dict['future_gaussian_depth_targets'] = item['future_gaussian_depth_targets']
         for flow_key in ('flow_3d', 'flow_valid_mask', 'future_flow_3d', 'future_flow_valid_mask',
                          'gaussian_flow_targets', 'gaussian_flow_valid_mask'):
             if flow_key in item:
@@ -588,7 +590,7 @@ class FeatureTransform:
                     images[image_key] = _to_uint8(item[image_key])
                 else:
                     images[image_key] = _to_uint8(item[image_key][0])
-                    future_images[image_key] = _to_uint8(item[image_key][-1])
+                    future_images[image_key] = _to_uint8(item[image_key][1:])
 
         actions, action_joints_pad = [], []
         states, state_joints_pad = [], []

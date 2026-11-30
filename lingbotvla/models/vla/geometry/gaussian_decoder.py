@@ -37,6 +37,8 @@ class GaussianParameters:
     nu_xyz: Tensor | None = None
     velocity_reg: Tensor | None = None
     future_depth_aux: Tensor | None = None
+    camera_xyz: Tensor | None = None
+    cam_to_world: Tensor | None = None
 
 
 def _reset_child_parameters(module: nn.Module) -> None:
@@ -446,6 +448,8 @@ class GaussianParameterDecoder(nn.Module):
         sh = sh_padded.reshape(batch, self.num_gaussians, 4, 3)
         colors = torch.sigmoid(sh[..., 0, :])
 
+        camera_xyz = None
+        cam_to_world_out = None
         if intrinsics is not None or world_to_cam is not None:
             if intrinsics is None or world_to_cam is None or target_hw is None:
                 raise ValueError("intrinsics, world_to_cam, and target_hw are required together")
@@ -469,6 +473,8 @@ class GaussianParameterDecoder(nn.Module):
             y = (v - k[:, None, 1, 2]) / k[:, None, 1, 1] * z
             xyz_cam = torch.stack((x, y, z), dim=-1)
             cam_to_world = torch.linalg.inv(t_world_cam.float()).to(decoder_dtype)
+            camera_xyz = xyz_cam
+            cam_to_world_out = cam_to_world
             means = torch.einsum("bij,bnj->bni", cam_to_world[:, :3, :3], xyz_cam)
             means = means + cam_to_world[:, None, :3, 3]
             means = torch.clamp(means, min=-100.0, max=100.0)
@@ -485,6 +491,8 @@ class GaussianParameterDecoder(nn.Module):
             opacities=opacity_maps.reshape(batch, self.num_gaussians, 1),
             sh=sh,
             depth_map=depth_map.unsqueeze(1),
+            camera_xyz=camera_xyz,
+            cam_to_world=cam_to_world_out,
         )
 
     def _shared_features_from_tokens(self, tokens: Tensor) -> Tensor:
@@ -509,9 +517,18 @@ class GaussianParameterDecoder(nn.Module):
         nu = nu_map.permute(0, 2, 3, 1).reshape(b, n, 3)
         factor = float(horizon_idx + 1 if velocity_time_factor is None else velocity_time_factor)
         delta = torch.nan_to_num(nu * factor)
-        means = torch.clamp(torch.nan_to_num(static_params.means + delta), -100.0, 100.0)
-        depth = means[..., 2].reshape(b, 1, h, w).clamp(0.0, 8.0)
+        xyz0 = static_params.camera_xyz
+        if xyz0 is None:
+            xyz0 = static_params.means
+        xyz_cam = torch.nan_to_num(xyz0 + delta)
+        if static_params.cam_to_world is not None:
+            means = torch.einsum("bij,bnj->bni", static_params.cam_to_world[:, :3, :3], xyz_cam)
+            means = means + static_params.cam_to_world[:, None, :3, 3]
+        else:
+            means = xyz_cam
+        means = torch.clamp(torch.nan_to_num(means), -100.0, 100.0)
+        depth = xyz_cam[..., 2].reshape(b, 1, h, w).clamp(0.0, 8.0)
         aux = self.future_depth_head(self._shared_features_from_tokens(tokens), horizon_idx=horizon_idx) if self.future_depth_head is not None else None
-        return GaussianParameters(means=means, scales=static_params.scales, rotations=static_params.rotations, colors=static_params.colors, opacities=static_params.opacities, sh=static_params.sh, depth_map=depth, raw_delta_xyz=delta, nu_xyz=nu, velocity_reg=motion['velocity_reg'], future_depth_aux=aux)
+        return GaussianParameters(means=means, scales=static_params.scales, rotations=static_params.rotations, colors=static_params.colors, opacities=static_params.opacities, sh=static_params.sh, depth_map=depth, raw_delta_xyz=delta, nu_xyz=nu, velocity_reg=motion['velocity_reg'], future_depth_aux=aux, camera_xyz=xyz_cam, cam_to_world=static_params.cam_to_world)
 
 # [SIDA--]

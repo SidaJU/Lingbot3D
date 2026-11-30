@@ -207,13 +207,24 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_mta_layers: int = field(default=2, metadata={"help": "MTA layers."})
     gaussian_future_depth_loss_weight: float = field(default=0.05, metadata={"help": "Future Gaussian depth auxiliary weight."})
     gaussian_flow_loss_weight: float = field(default=0.0, metadata={"help": "Gaussian 3D scene-flow supervision weight."})
-    gaussian_future_prediction_horizon: int = field(default=1, metadata={"help": "Number of future rollout horizons."})
+    gaussian_future_prediction_horizon: int = field(default=5, metadata={"help": "Number of future rollout horizons."})
+    gaussian_future_prediction_offsets: List[int] = field(default_factory=lambda: [1, 2, 3, 4, 5], metadata={"help": "Future frame offsets used by the world-model rollout."})
     gaussian_use_velocity_future_gaussians: bool = field(default=True, metadata={"help": "Use GaussianDream velocity rollout."})
     gaussian_velocity_world_model_scale: float = field(default=2.0, metadata={"help": "Velocity field scale."})
     gaussian_use_future_depth_aux: bool = field(default=True, metadata={"help": "Enable future depth auxiliary head."})
     gaussian_future_depth_aux_downsample: int = field(default=2, metadata={"help": "Future depth auxiliary downsample."})
-    gaussian_future_render_loss_weight: float = field(default=0.1, metadata={"help": "Future rendered-frame loss weight."})
+    gaussian_future_depth_aux_loss_weight: float = field(default=0.02, metadata={"help": "Official future depth auxiliary loss weight."})
+    gaussian_future_render_loss_weight: float = field(default=0.2, metadata={"help": "Future rendered-frame loss weight."})
+    gaussian_future_motion_loss_gain: float = field(default=2.0, metadata={"help": "Motion-aware future render loss gain."})
+    gaussian_future_motion_rgb_threshold: float = field(default=0.03, metadata={"help": "RGB motion threshold."})
+    gaussian_future_motion_blur_kernel: int = field(default=9, metadata={"help": "Motion weight blur kernel."})
     gaussian_future_horizon_loss_decay: float = field(default=1.0, metadata={"help": "Future horizon loss decay."})
+    gaussian_world_loss_multiplier: float = field(default=1.0, metadata={"help": "Multiplier applied to all world-model losses."})
+    gaussian_flow_loss_type: str = field(default="mse", metadata={"help": "3D flow loss type."})
+    gaussian_flow_first_horizon_only: bool = field(default=False, metadata={"help": "Supervise only the first future horizon."})
+    gaussian_flow_channel_weights: List[float] = field(default_factory=lambda: [1.0, 1.0, 2.0], metadata={"help": "3D flow channel weights."})
+    gaussian_flow_horizon_weights: List[float] = field(default_factory=lambda: [1.0, 1.0, 1.0, 1.0, 1.0], metadata={"help": "Per-horizon flow weights."})
+    gaussian_slot_transform_reg_weight: float = field(default=1e-3, metadata={"help": "Velocity field regularization weight."})
     gaussian_output_grid_size: int = field(default=256, metadata={"help": "Static Gaussian output grid side."})
     gaussian_adapter_dim: int = field(default=512, metadata={"help": "Gaussian adapter width."})
     gaussian_adapter_heads: int = field(default=8, metadata={"help": "Gaussian adapter attention heads."})
@@ -226,8 +237,9 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_use_fused_rasterizer: bool = field(default=True, metadata={"help": "Use CUDA Gaussian rasterizer."})
     gaussian_render_views: Optional[List[str]] = field(default=None, metadata={"help": "Views used for Gaussian render supervision."})
     gaussian_scale_reg_weight: float = field(default=0.001, metadata={"help": "Gaussian scale regularization weight."})
-    gaussian_opacity_reg_weight: float = field(default=0.01, metadata={"help": "Gaussian opacity regularization weight."})
+    gaussian_opacity_reg_weight: float = field(default=0.001, metadata={"help": "Gaussian opacity regularization weight."})
     gaussian_edge_smooth_weight: float = field(default=0.01, metadata={"help": "Edge-aware depth smoothness weight."})
+    gaussian_sh_dc_reg_weight: float = field(default=0.01, metadata={"help": "SH DC appearance regularization weight."})
     gaussian_use_vggt_depth_target: bool = field(default=True, metadata={"help": "Use VGGT depth as the pseudo target."})
     gaussian_use_offline_depth_target: bool = field(default=True, metadata={"help": "Use offline DA2 depth loaded from the dataset."})
     gaussian_depth_loss_weight: float = field(default=0.1, metadata={"help": "Gaussian pseudo-depth loss weight."})
@@ -993,6 +1005,7 @@ def main():
                     gaussian_flow_targets = micro_batch.pop('future_flow_3d', None)
                 gaussian_flow_valid_mask = micro_batch.pop('future_flow_valid_mask', None)
                 gaussian_depth_targets = micro_batch.pop('gaussian_depth_targets', None)
+                future_gaussian_depth_targets = micro_batch.pop('future_gaussian_depth_targets', None)
                 # [SIDA--]
                 if use_depth_align:
                     with torch.no_grad():
@@ -1033,6 +1046,7 @@ def main():
                         future_video_current_patch=future_video_current_dino,
                         render_target_images=render_target_images,
                         gaussian_depth_targets=gaussian_depth_targets,
+                        future_gaussian_depth_targets=future_gaussian_depth_targets,
                         future_gaussian_rgb_images=future_pil_images,
                         gaussian_flow_targets=gaussian_flow_targets,
                         gaussian_flow_valid_mask=gaussian_flow_valid_mask,

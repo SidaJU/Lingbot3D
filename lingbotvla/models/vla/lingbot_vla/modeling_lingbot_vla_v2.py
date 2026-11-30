@@ -580,8 +580,6 @@ class FlowMatchingV2(FlowMatchingV1):
                 )
                 self.gaussian_future_query_to_mta = nn.Linear(vlm_hidden_size, 512)
                 self.gaussian_mta_to_future = nn.Linear(512, vlm_hidden_size)
-                self.gaussian_future_depth_head = nn.Linear(vlm_hidden_size, 1)
-                self.gaussian_future_flow_head = nn.Linear(vlm_hidden_size, 3)
                 self.gaussian_future_query_tokens = nn.Parameter(
                     torch.randn(1, self.gaussian_num_tokens, vlm_hidden_size) * 0.02
                 )
@@ -590,8 +588,6 @@ class FlowMatchingV2(FlowMatchingV1):
                 )
             else:
                 self.gaussian_mta = None
-                self.gaussian_future_depth_head = None
-                self.gaussian_future_flow_head = None
                 self.gaussian_future_query_to_mta = None
                 self.gaussian_mta_to_future = None
         else:
@@ -745,37 +741,37 @@ class FlowMatchingV2(FlowMatchingV1):
             gaussian_3d_tokens = self.gaussian_3d_adapter(vggt_features).to(dtype=embed_dtype)
             self.gaussian_vggt._last_mta_features = getattr(self.gaussian_vggt, "last_mta_features", None)
         gaussian_future_tokens = None
-        if self.gaussian_world_model and future_gaussian_rgb_images is not None:
-            if future_gaussian_rgb_images.ndim == 6:
-                future_input = future_gaussian_rgb_images[:, 0]
-            elif future_gaussian_rgb_images.ndim == 5:
-                future_input = future_gaussian_rgb_images
-            else:
-                raise ValueError(
-                    "future_gaussian_rgb_images must be [B,T,V,C,H,W] or [B,V,C,H,W], "
-                    f"got {tuple(future_gaussian_rgb_images.shape)}"
+        if self.gaussian_world_model and gaussian_3d_tokens is not None:
+            # GaussianDream does not encode target future RGB frames into the
+            # prefix.  The future segment is a learned query decoded from the
+            # current VGGT MTA taps; future RGB/depth/flow are supervision only.
+            current_taps = getattr(self.gaussian_vggt, "last_mta_features", {}) or {}
+            keys = tuple(getattr(self, "future_mta_layer_keys", (11, 17, 23)))
+            if self.gaussian_mta is None or self.gaussian_future_query_to_mta is None or self.gaussian_mta_to_future is None:
+                raise RuntimeError("GaussianDream world-model MTA modules are not initialized")
+            if not all(key in current_taps for key in keys):
+                raise RuntimeError(
+                    "GaussianDream world-model requires VGGT MTA taps "
+                    f"{keys}; available taps={tuple(sorted(current_taps))}"
                 )
-            future_features = self.gaussian_vggt(future_input)
-            future_tokens = self.gaussian_3d_adapter(future_features).to(dtype=embed_dtype)
-            query = self.gaussian_future_query_tokens.to(device=future_tokens.device, dtype=future_tokens.dtype)
-            spatial = self.gaussian_future_spatial_pos.to(device=future_tokens.device, dtype=future_tokens.dtype)
-            query = query + spatial
-            current_taps = getattr(self.gaussian_vggt, "_last_mta_features", {}) or {}
-            future_taps = getattr(self.gaussian_vggt, "last_mta_features", {}) or {}
-            keys = (11, 17, 23)
-            if all(k in current_taps and k in future_taps for k in keys):
-                layer_features = [
-                    torch.stack([current_taps[k][:, 0], future_taps[k][:, 0]], dim=1)
-                    for k in keys
-                ]
-                motion_query = self.gaussian_future_query_to_mta(query).unsqueeze(1).expand(-1, 2, -1, -1)
-                temporal = self.gaussian_mta(motion_query, layer_features)
-                gaussian_future_tokens = self.gaussian_mta_to_future(temporal[:, 1]).to(dtype=embed_dtype)
-            else:
-                temporal = torch.stack([gaussian_3d_tokens, future_tokens], dim=1)
-                temporal = self.gaussian_mta(temporal)
-                gaussian_future_tokens = temporal[:, 1]
-            gaussian_future_tokens = gaussian_future_tokens + query
+            tap_frames = min(int(current_taps[key].shape[1]) for key in keys)
+            if tap_frames <= 0:
+                raise RuntimeError("VGGT MTA taps contain no temporal frames")
+            layer_features = [current_taps[key][:, :tap_frames] for key in keys]
+            query = self.gaussian_future_query_tokens.to(
+                device=gaussian_3d_tokens.device, dtype=gaussian_3d_tokens.dtype
+            )
+            motion_query = self.gaussian_future_query_to_mta(query).unsqueeze(1).expand(
+                -1, tap_frames, -1, -1
+            )
+            temporal = self.gaussian_mta(motion_query, layer_features)
+            # The official policy takes the current (last context) MTA slot and
+            # projects it once into the 1024-token future segment.
+            gaussian_future_tokens = self.gaussian_mta_to_future(temporal[:, -1]).to(dtype=embed_dtype)
+            spatial = self.gaussian_future_spatial_pos.to(
+                device=gaussian_future_tokens.device, dtype=gaussian_future_tokens.dtype
+            )
+            gaussian_future_tokens = gaussian_future_tokens + spatial
             self._gaussian_future_token_count = gaussian_future_tokens.shape[1]
         else:
             self._gaussian_future_token_count = 0
@@ -1065,9 +1061,11 @@ class FlowMatchingV2(FlowMatchingV1):
         base_current = float(getattr(self.config, "gaussian_depth_current_frame_weight", 0.5))
         if stage == 1:
             self.config.gaussian_depth_current_frame_weight = base_current
+            self.config.gaussian_world_loss_multiplier = 1.0
         else:
             world_multiplier = float(getattr(self.config, "gaussian_stage2_world_loss_multiplier", 0.1))
             self.config.gaussian_depth_current_frame_weight = base_current * world_multiplier
+            self.config.gaussian_world_loss_multiplier = world_multiplier
         if depth_weight is not None:
             self.config.gaussian_depth_loss_weight = float(depth_weight)
         self._gaussian_active_stage = stage
@@ -1227,6 +1225,10 @@ class FlowMatchingV2(FlowMatchingV1):
         )
         metrics["gaussian_render/reg_loss"] = reg_loss.detach()
         render_loss = render_loss + reg_loss
+        if getattr(gaussian_params, "sh", None) is not None:
+            sh_dc_reg = float(getattr(self.config, "gaussian_sh_dc_reg_weight", 0.01)) * gaussian_params.sh[..., 0, :].square().mean()
+            render_loss = render_loss + sh_dc_reg
+            metrics["gaussian_render/sh_dc_reg"] = sh_dc_reg.detach()
 
         edge_weight = float(getattr(self.config, "gaussian_edge_smooth_weight", 0.01))
         depth_map = getattr(gaussian_params, "depth_map", None)
@@ -1327,6 +1329,8 @@ class FlowMatchingV2(FlowMatchingV1):
         )
         if debug_enabled and os.environ.get("RANK", "0") == "0" and (is_first_dump or is_interval_dump):
             def _stats(value):
+                if value is None:
+                    return "None"
                 value = value.detach().float()
                 return (
                     f"shape={tuple(value.shape)} min={value.min().item():.6g} "
@@ -1469,6 +1473,7 @@ class FlowMatchingV2(FlowMatchingV1):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        future_gaussian_depth_targets=None,
         future_gaussian_rgb_images=None,
         gaussian_flow_targets=None,
         gaussian_flow_valid_mask=None,
@@ -1546,38 +1551,133 @@ class FlowMatchingV2(FlowMatchingV1):
         loss_future_gaussian_depth = outputs_embeds.new_zeros(())
         loss_gaussian_flow = outputs_embeds.new_zeros(())
         loss_future_gaussian_render = outputs_embeds.new_zeros(())
+        future_template_recon_loss = outputs_embeds.new_zeros(())
         future_start = getattr(self, "_gaussian_future_prefix_start", None)
         future_count = int(getattr(self, "_gaussian_future_token_count", 0))
         if self.gaussian_world_model and future_start is not None and future_count > 0:
             future_hidden = outputs_embeds[:, future_start:future_start + future_count]
             static_params = getattr(self, "_gaussian_static_params", None)
-            horizon_count = max(1, int(getattr(self.config, "gaussian_future_prediction_horizon", 1)))
+            configured_offsets = getattr(self.config, "gaussian_future_prediction_offsets", None)
+            if configured_offsets is None:
+                configured_offsets = tuple(range(1, int(getattr(self.config, "gaussian_future_prediction_horizon", 1)) + 1))
+            configured_offsets = tuple(int(offset) for offset in configured_offsets if int(offset) > 0)
+            if not configured_offsets:
+                configured_offsets = (1,)
+            horizon_count = len(configured_offsets)
             if future_gaussian_rgb_images is not None and future_gaussian_rgb_images.ndim == 6:
                 horizon_count = min(horizon_count, int(future_gaussian_rgb_images.shape[1]))
-            if future_depth_targets is not None and future_depth_targets.ndim == 5:
-                horizon_count = min(horizon_count, int(future_depth_targets.shape[1]))
+            if future_gaussian_depth_targets is not None and future_gaussian_depth_targets.ndim >= 5:
+                horizon_count = min(horizon_count, int(future_gaussian_depth_targets.shape[1]))
+            # Official GaussianDream builds the rollout template from the VLM
+            # future segment (1024 tokens), then freezes that template before
+            # applying velocity deltas at each horizon.
+            if self.gaussian_decoder is not None and camera_intrinsics is not None and camera_extrinsics is not None:
+                try:
+                    if render_target_images is not None and render_target_images.ndim == 5:
+                        template_target = render_target_images[:, 0].float().to(outputs_embeds.device)
+                        if template_target.detach().amax() > 1.5:
+                            template_target = template_target / 255.0
+                        static_params = self.gaussian_decoder(
+                            future_hidden,
+                            intrinsics=camera_intrinsics,
+                            world_to_cam=camera_extrinsics,
+                            target_hw=(template_target.shape[-2], template_target.shape[-1]),
+                            view_index=0,
+                            images=template_target,
+                        )
+                        future_render = self.gaussian_renderer(
+                            static_params,
+                            camera_intrinsics,
+                            camera_extrinsics,
+                            target_hw=(template_target.shape[-2], template_target.shape[-1]),
+                            view_index=0,
+                        )
+                        future_template_render = compute_rgb_render_loss(
+                            future_render,
+                            F.interpolate(template_target, size=future_render.shape[-2:], mode="bilinear", align_corners=False),
+                            lpips_fn=self._gaussian_lpips_holder[0] if self._gaussian_lpips_holder else None,
+                            lpips_weight=float(getattr(self.config, "gaussian_lpips_weight", 0.0)),
+                        )
+                        future_template_depth = outputs_embeds.new_zeros(())
+                        if gaussian_depth_targets is not None and static_params.depth_map is not None:
+                            target_depth = gaussian_depth_targets
+                            if target_depth.ndim == 5:
+                                target_depth = target_depth[:, 0]
+                            if target_depth.ndim == 3:
+                                target_depth = target_depth.unsqueeze(1)
+                            if target_depth.ndim == 4 and target_depth.shape[1] != 1:
+                                target_depth = target_depth[:, :1]
+                            target_depth = target_depth.float().to(static_params.depth_map)
+                            if bool(getattr(self.config, "gaussian_depth_target_is_disparity", True)):
+                                target_depth = da2_disparity_to_metric_depth(
+                                    target_depth,
+                                    min_depth=float(getattr(self.config, "gaussian_depth_min", 0.05)),
+                                    max_depth=float(getattr(self.config, "gaussian_depth_target_metric_max", 8.0)),
+                                    disparity_offset=float(getattr(self.config, "gaussian_depth_target_disparity_offset", 1.0)),
+                                )
+                            target_depth = F.interpolate(target_depth, size=static_params.depth_map.shape[-2:], mode="bilinear", align_corners=False)
+                            future_template_depth = compute_gaussian_depth_loss(
+                                static_params.depth_map,
+                                target_depth,
+                                min_depth=float(getattr(self.config, "gaussian_depth_min", 0.05)),
+                                max_depth=float(getattr(self.config, "gaussian_depth_max", 8.0)),
+                            )
+                        current_weight = float(getattr(self.config, "gaussian_depth_current_frame_weight", 0.5))
+                        future_template_recon_loss = current_weight * (
+                            float(getattr(self.config, "gaussian_render_loss_weight", 0.2)) * future_template_render
+                            + float(getattr(self.config, "gaussian_depth_loss_weight", 0.1)) * future_template_depth
+                        )
+                except Exception as error:
+                    logger.warning("Future-token static template decode failed; using current template: %s", error)
             decay = float(getattr(self.config, "gaussian_future_horizon_loss_decay", 1.0))
             horizon_weights = outputs_embeds.new_tensor([decay ** h for h in range(horizon_count)])
             horizon_weights = horizon_weights / horizon_weights.sum().clamp_min(1e-6)
             render_terms = []
             depth_terms = []
             flow_terms = []
+            velocity_reg_terms = []
+            if static_params is not None:
+                # GaussianDream freezes the current-frame template before
+                # rolling it forward.  Future losses therefore train the
+                # velocity/depth heads without backpropagating through the
+                # static scale, opacity, color, or pose predictions twice.
+                static_params = type(static_params)(
+                    **{
+                        name: (value.detach() if torch.is_tensor(value) else value)
+                        for name, value in vars(static_params).items()
+                    }
+                )
             for horizon_idx in range(horizon_count):
+                if bool(getattr(self.config, "gaussian_flow_first_horizon_only", False)) and horizon_idx > 0:
+                    flow_supervision_enabled = False
+                else:
+                    flow_supervision_enabled = True
                 if static_params is None or self.gaussian_decoder is None:
                     break
                 future_params = self.gaussian_decoder.decode_future_from_static(
                     future_hidden,
                     static_params,
                     horizon_idx=horizon_idx,
-                    velocity_time_factor=float(horizon_idx + 1),
+                    velocity_time_factor=float(configured_offsets[horizon_idx] / configured_offsets[0]),
                     base_depth=getattr(static_params, "depth_map", None),
                 )
-                if future_params.future_depth_aux is not None and future_depth_targets is not None:
-                    depth_target = future_depth_targets[:, horizon_idx] if future_depth_targets.ndim == 5 else future_depth_targets
+                if future_params.velocity_reg is not None:
+                    velocity_reg_terms.append(horizon_weights[horizon_idx] * future_params.velocity_reg)
+                if future_params.future_depth_aux is not None and future_gaussian_depth_targets is not None:
+                    depth_target = future_gaussian_depth_targets[:, horizon_idx]
+                    if depth_target.ndim == 5:
+                        depth_target = depth_target[:, 0]
                     if depth_target.ndim == 3:
                         depth_target = depth_target.unsqueeze(1)
                     if depth_target.ndim == 4 and depth_target.shape[1] != 1:
                         depth_target = depth_target[:, :1]
+                    if bool(getattr(self.config, "gaussian_depth_target_is_disparity", True)):
+                        depth_target = da2_disparity_to_metric_depth(
+                            depth_target.float(),
+                            min_depth=float(getattr(self.config, "gaussian_depth_min", 0.05)),
+                            max_depth=float(getattr(self.config, "gaussian_depth_target_metric_max", 8.0)),
+                            disparity_offset=float(getattr(self.config, "gaussian_depth_target_disparity_offset", 1.0)),
+                        )
                     depth_target = F.interpolate(
                         depth_target.float().to(future_params.future_depth_aux),
                         size=future_params.future_depth_aux.shape[-2:],
@@ -1585,9 +1685,9 @@ class FlowMatchingV2(FlowMatchingV1):
                         align_corners=False,
                     )
                     depth_terms.append(horizon_weights[horizon_idx] * F.l1_loss(future_params.future_depth_aux.float(), depth_target))
-                if gaussian_flow_targets is not None and future_params.raw_delta_xyz is not None:
+                if flow_supervision_enabled and gaussian_flow_targets is not None and future_params.raw_delta_xyz is not None:
                     flow_target = gaussian_flow_targets
-                    if flow_target.ndim == 6:
+                    if flow_target.ndim == 5:
                         flow_target = flow_target[:, min(horizon_idx, flow_target.shape[1] - 1)]
                     flow_target = F.interpolate(
                         flow_target.permute(0, 3, 1, 2).float().to(outputs_embeds.device),
@@ -1600,30 +1700,96 @@ class FlowMatchingV2(FlowMatchingV1):
                         valid = valid[:, min(horizon_idx, valid.shape[1] - 1)]
                     if valid is not None:
                         valid = F.interpolate(valid.unsqueeze(1).float(), size=(int(round(future_params.raw_delta_xyz.shape[1] ** 0.5)),) * 2, mode="nearest").squeeze(1) > 0.5
-                    flow_terms.append(horizon_weights[horizon_idx] * flow_supervision_loss(future_params.raw_delta_xyz, flow_target, valid_mask=valid))
+                    flow_horizon_weights = tuple(
+                        float(value) for value in getattr(
+                            self.config, "gaussian_flow_horizon_weights", (1.0, 1.0, 1.0, 1.0, 1.0)
+                        )
+                    )
+                    flow_horizon_weight = flow_horizon_weights[min(horizon_idx, len(flow_horizon_weights) - 1)] if flow_horizon_weights else 1.0
+                    flow_terms.append(horizon_weights[horizon_idx] * flow_horizon_weight * flow_supervision_loss(
+                        future_params.raw_delta_xyz,
+                        flow_target,
+                        valid_mask=valid,
+                        channel_weights=tuple(getattr(self.config, "gaussian_flow_channel_weights", (1.0, 1.0, 2.0))),
+                        loss_type=str(getattr(self.config, "gaussian_flow_loss_type", "mse")),
+                    ))
                 if future_gaussian_rgb_images is not None and camera_intrinsics is not None and camera_extrinsics is not None:
                     target_frame = future_gaussian_rgb_images[:, horizon_idx] if future_gaussian_rgb_images.ndim == 6 else future_gaussian_rgb_images
                     if target_frame.ndim == 4:
                         target_frame = target_frame.unsqueeze(1)
                     if target_frame.ndim == 5 and target_frame.shape[1] > 0:
-                        view_index = 0
-                        target = target_frame[:, view_index].float().to(outputs_embeds.device)
-                        if target.detach().amax() > 1.5:
-                            target = target / 255.0
-                        rendered = self.gaussian_renderer(
-                            future_params,
-                            camera_intrinsics,
-                            camera_extrinsics,
-                            target_hw=(target.shape[-2], target.shape[-1]),
-                            view_index=view_index,
-                        )
-                        render_terms.append(horizon_weights[horizon_idx] * compute_rgb_render_loss(rendered, F.interpolate(target, size=rendered.shape[-2:], mode="bilinear", align_corners=False)))
+                        future_view_losses = []
+                        max_views = min(target_frame.shape[1], camera_intrinsics.shape[1], camera_extrinsics.shape[1])
+                        lpips_fn = self._gaussian_lpips_holder[0] if self._gaussian_lpips_holder else None
+                        lpips_weight = float(getattr(self.config, "gaussian_lpips_weight", 0.0))
+                        for view_index in range(max_views):
+                            target = target_frame[:, view_index].float().to(outputs_embeds.device)
+                            if target.detach().amax() > 1.5:
+                                target = target / 255.0
+                            motion_weight = None
+                            if render_target_images is not None and render_target_images.ndim == 5:
+                                current_rgb = render_target_images[:, view_index].float().to(outputs_embeds.device)
+                                if current_rgb.detach().amax() > 1.5:
+                                    current_rgb = current_rgb / 255.0
+                                if current_rgb.shape[-2:] != target.shape[-2:]:
+                                    current_rgb = F.interpolate(
+                                        current_rgb, size=target.shape[-2:], mode="bilinear", align_corners=False
+                                    )
+                                motion = (target.detach() - current_rgb.detach()).abs().mean(1, keepdim=True)
+                                motion = torch.relu(
+                                    motion - float(getattr(self.config, "gaussian_future_motion_rgb_threshold", 0.03))
+                                )
+                                kernel = max(1, int(getattr(self.config, "gaussian_future_motion_blur_kernel", 9)))
+                                if kernel % 2 == 0:
+                                    kernel += 1
+                                if kernel > 1:
+                                    motion = F.avg_pool2d(motion, kernel, stride=1, padding=kernel // 2)
+                                motion = motion / motion.mean(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
+                                motion_weight = torch.clamp(
+                                    1.0 + float(getattr(self.config, "gaussian_future_motion_loss_gain", 2.0)) * motion,
+                                    min=0.35,
+                                    max=4.0,
+                                )
+                            rendered = self.gaussian_renderer(
+                                future_params,
+                                camera_intrinsics,
+                                camera_extrinsics,
+                                target_hw=(target.shape[-2], target.shape[-1]),
+                                view_index=view_index,
+                            )
+                            future_view_losses.append(compute_rgb_render_loss(
+                                rendered,
+                                F.interpolate(target, size=rendered.shape[-2:], mode="bilinear", align_corners=False),
+                                lpips_fn=lpips_fn,
+                                lpips_weight=lpips_weight,
+                                motion_weight=motion_weight,
+                            ))
+                        if future_view_losses:
+                            future_frame_loss = torch.stack(future_view_losses).mean()
+                            future_frame_loss = future_frame_loss + compute_gaussian_regularization(
+                                future_params.scales,
+                                future_params.opacities,
+                                lambda_scale=float(getattr(self.config, "gaussian_scale_reg_weight", 0.001)),
+                                lambda_opacity=float(getattr(self.config, "gaussian_opacity_reg_weight", 0.001)),
+                            )
+                            future_frame_loss = future_frame_loss + float(
+                                getattr(self.config, "gaussian_sh_dc_reg_weight", 0.01)
+                            ) * future_params.sh[..., 0, :].square().mean()
+                            edge_weight = float(getattr(self.config, "gaussian_edge_smooth_weight", 0.01))
+                            if edge_weight > 0.0 and future_params.depth_map is not None:
+                                edge_target = target_frame[:, 0].float().to(outputs_embeds.device)
+                                if edge_target.detach().amax() > 1.5:
+                                    edge_target = edge_target / 255.0
+                                future_frame_loss = future_frame_loss + edge_weight * compute_edge_smooth_loss(edge_target, future_params.depth_map)
+                            render_terms.append(horizon_weights[horizon_idx] * future_frame_loss)
             if depth_terms:
                 loss_future_gaussian_depth = torch.stack(depth_terms).sum()
             if flow_terms:
                 loss_gaussian_flow = torch.stack(flow_terms).sum()
             if render_terms:
                 loss_future_gaussian_render = torch.stack(render_terms).sum()
+            if velocity_reg_terms:
+                align_metrics["gaussian_velocity_reg"] = torch.stack(velocity_reg_terms).sum().detach()
             if torch.is_tensor(loss_future_gaussian_depth):
                 align_metrics["gaussian_future_depth_loss"] = loss_future_gaussian_depth.detach()
             if torch.is_tensor(loss_gaussian_flow):
@@ -1685,6 +1851,25 @@ class FlowMatchingV2(FlowMatchingV1):
             future_video_preds = None
             current_video_preds = None
 
+        # The inner model returns the historical 12-item tuple. Fold all
+        # GaussianDream world-model terms into its differentiable Gaussian loss
+        # before the tuple is returned.
+        future_depth_weight = float(getattr(
+            self.config,
+            "gaussian_future_depth_aux_loss_weight",
+            getattr(self.config, "gaussian_future_depth_loss_weight", 0.02),
+        ))
+        world_loss_multiplier = float(getattr(self.config, "gaussian_world_loss_multiplier", 1.0))
+        loss_gaussian = loss_gaussian + world_loss_multiplier * (
+            future_template_recon_loss
+            + future_depth_weight * loss_future_gaussian_depth
+            + float(getattr(self.config, "gaussian_flow_loss_weight", 0.0)) * loss_gaussian_flow
+            + float(getattr(self.config, "gaussian_future_render_loss_weight", 0.2)) * loss_future_gaussian_render
+            + float(getattr(self.config, "gaussian_slot_transform_reg_weight", 1e-3)) * (
+                torch.stack(velocity_reg_terms).sum() if "velocity_reg_terms" in locals() and velocity_reg_terms else loss_gaussian.new_zeros(())
+            )
+        )
+
         suffix_out = suffix_out[:, -self.config.n_action_steps :]
         if getattr(self.config, "action_fp32", False):
             v_t = self._fp32_linear(self.action_out_proj, suffix_out)
@@ -1716,6 +1901,15 @@ class FlowMatchingV2(FlowMatchingV1):
             moe_metrics["gaussian_render_loss_raw"] = loss_gaussian.detach()
         if align_metrics:
             moe_metrics.update(align_metrics)
+        future_depth_metric = align_metrics.get("gaussian_future_depth_loss")
+        flow_metric = align_metrics.get("gaussian_flow_loss")
+        future_render_metric = align_metrics.get("gaussian_future_render_loss")
+        future_depth_loss = future_depth_metric if torch.is_tensor(future_depth_metric) else loss_gaussian.new_zeros(())
+        flow_loss = flow_metric if torch.is_tensor(flow_metric) else loss_gaussian.new_zeros(())
+        future_render_loss = future_render_metric if torch.is_tensor(future_render_metric) else loss_gaussian.new_zeros(())
+        velocity_reg = getattr(getattr(self, "_gaussian_static_params", None), "velocity_reg", None)
+        if torch.is_tensor(velocity_reg):
+            moe_metrics["gaussian_velocity_reg"] = velocity_reg.detach()
         if not getattr(self, "_gaussian_action_loss_enabled", True):
             losses = losses * 0.0
         return losses, loss_depth, loss_future_depth, loss_future_video, loss_gaussian, depth_preds, seq_wise_loss, router_z_loss, moe_metrics, future_depth_preds, future_video_preds, current_video_preds
@@ -2068,6 +2262,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        future_gaussian_depth_targets=None,
         future_gaussian_rgb_images=None,
         gaussian_flow_targets=None,
         gaussian_flow_valid_mask=None,
@@ -2110,10 +2305,14 @@ class LingbotVlaV2Policy(PreTrainedModel):
             camera_extrinsics=camera_extrinsics,
             render_target_images=render_target_images,
             gaussian_depth_targets=gaussian_depth_targets,
+            future_gaussian_depth_targets=future_gaussian_depth_targets,
             future_gaussian_rgb_images=future_gaussian_rgb_images,
             gaussian_flow_targets=gaussian_flow_targets,
             gaussian_flow_valid_mask=gaussian_flow_valid_mask,
         )
+        loss_future_gaussian_depth = moe_metrics.get("gaussian_future_depth_loss", torch.zeros((), device=loss_gaussian.device, dtype=loss_gaussian.dtype))
+        loss_gaussian_flow = moe_metrics.get("gaussian_flow_loss", torch.zeros((), device=loss_gaussian.device, dtype=loss_gaussian.dtype))
+        loss_future_gaussian_render = moe_metrics.get("gaussian_future_render_loss", torch.zeros((), device=loss_gaussian.device, dtype=loss_gaussian.dtype))
 
         if joint_mask is not None:
             if "repeat" in self.config.loss_type:
@@ -2136,9 +2335,6 @@ class LingbotVlaV2Policy(PreTrainedModel):
             + loss_future_depth
             + loss_future_video
             + loss_gaussian
-            + float(getattr(self.config, "gaussian_future_depth_loss_weight", 0.05)) * loss_future_gaussian_depth
-            + float(getattr(self.config, "gaussian_flow_loss_weight", 0.0)) * loss_gaussian_flow
-            + float(getattr(self.config, "gaussian_future_render_loss_weight", 0.1)) * loss_future_gaussian_render
             + seq_wise_loss
             + router_z_loss
         )
@@ -2146,6 +2342,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
         loss_dict["gaussian_render_loss"] = loss_gaussian.detach()
         loss_dict["gaussian_future_depth_loss"] = loss_future_gaussian_depth.detach()
         loss_dict["gaussian_flow_loss"] = loss_gaussian_flow.detach()
+        loss_dict["gaussian_future_render_loss"] = loss_future_gaussian_render.detach()
         if moe_metrics:
             loss_dict.update(moe_metrics)
         return total_loss, loss_vla, loss_depth, loss_future_depth, loss_future_video, seq_wise_loss, loss_dict, depth_preds, future_depth_preds, future_video_preds, current_video_preds

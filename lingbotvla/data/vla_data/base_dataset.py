@@ -289,7 +289,7 @@ class VLADataset(Dataset):
                 key.rsplit('.', 1)[-1] for key in self.feature_transform.feature_config.images
             ]
             self._depth_image_hw = tuple(image_size)
-            self.feature_transform.feature_to_keep.add("gaussian_depth_targets")
+            self.feature_transform.feature_to_keep.update({"gaussian_depth_targets", "future_gaussian_depth_targets"})
         # [SIDA--]
 
         self.return_item = return_item
@@ -324,7 +324,12 @@ class VLADataset(Dataset):
 
         fps = self.dataset_meta.fps
         if self.use_future_image:
-            offsets = [0, (self.chunk_size - 1) / fps]
+            configured = getattr(self.model_config, "gaussian_future_prediction_offsets", None)
+            if configured is None:
+                horizon = int(getattr(self.model_config, "gaussian_future_prediction_horizon", 5))
+                configured = tuple(range(1, max(1, horizon) + 1))
+            step = (self.chunk_size - 1) / fps
+            offsets = [0.0] + [step * int(offset) for offset in configured if int(offset) > 0]
             return {cam: offsets for cam in self.feature_transform.org_features['images']}
         else:
             return {}
@@ -388,6 +393,34 @@ class VLADataset(Dataset):
                     align_corners=False,
                 ).squeeze(1)
             raw_item["gaussian_depth_targets"] = depths.unsqueeze(1)
+            configured_offsets = getattr(self.model_config, "gaussian_future_prediction_offsets", None)
+            if configured_offsets is None:
+                horizon = int(getattr(self.model_config, "gaussian_future_prediction_horizon", 5))
+                configured_offsets = tuple(range(1, max(1, horizon) + 1))
+            offsets = [int(offset) for offset in configured_offsets if int(offset) > 0]
+            if not offsets:
+                offsets = [1]
+            step = max(1, self.chunk_size - 1)
+            future_depths = []
+            for offset in offsets:
+                future_frame = frame_index + step * offset
+                if future_frame >= self.depth_metadata_index.frame_counts[episode_index]:
+                    future_depths.append(torch.zeros_like(depths))
+                    continue
+                future_depths.append(torch.from_numpy(np.stack([
+                    self.depth_metadata_index.for_frame(episode_index, future_frame, camera_name)
+                    for camera_name in self._depth_camera_names
+                ])).float())
+            if future_depths:
+                future_depths = torch.stack(future_depths, dim=0)
+                if future_depths.shape[-2:] != self._depth_image_hw:
+                    future_depths = F.interpolate(
+                        future_depths.reshape(-1, 1, *future_depths.shape[-2:]),
+                        size=self._depth_image_hw,
+                        mode="bilinear",
+                        align_corners=False,
+                    ).reshape(future_depths.shape[0], future_depths.shape[1], *self._depth_image_hw)
+                raw_item["future_gaussian_depth_targets"] = future_depths.unsqueeze(2)
         # [SIDA--]
         # [SIDA++] offline pseudo 3D scene-flow targets (t -> t+future_stride)
         if self.flow_metadata_index is not None:
@@ -395,18 +428,20 @@ class VLADataset(Dataset):
             frame_index = int(torch.as_tensor(raw_item["frame_index"]).reshape(-1)[0].item())
             flow3d, flow_valid = self.flow_metadata_index.for_frame(episode_index, frame_index)
             flow_hw = self._flow_image_hw
-            if flow3d.shape[-2:] != flow_hw:
+            if flow3d.shape[-3:-1] != flow_hw:
+                flow_tensor = torch.from_numpy(flow3d).float()
+                valid_tensor = torch.from_numpy(flow_valid).float()
                 flow3d = F.interpolate(
-                    torch.from_numpy(flow3d).permute(2, 0, 1).unsqueeze(0),
+                    flow_tensor.permute(0, 3, 1, 2),
                     size=flow_hw,
                     mode="bilinear",
                     align_corners=False,
-                ).squeeze(0).permute(1, 2, 0).numpy()
+                ).permute(0, 2, 3, 1).numpy()
                 flow_valid = F.interpolate(
-                    torch.from_numpy(flow_valid).unsqueeze(0).unsqueeze(0).float(),
+                    valid_tensor.unsqueeze(1),
                     size=flow_hw,
                     mode="nearest",
-                ).squeeze(0).squeeze(0).numpy().astype(bool)
+                ).squeeze(1).numpy().astype(bool)
             raw_item["future_flow_3d"] = torch.from_numpy(np.ascontiguousarray(flow3d)).float()
             raw_item["future_flow_valid_mask"] = torch.from_numpy(np.ascontiguousarray(flow_valid)).bool()
         # [SIDA--]

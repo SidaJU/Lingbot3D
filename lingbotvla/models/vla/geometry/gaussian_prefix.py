@@ -1,8 +1,9 @@
 """Single-step static Gaussian prefix adapter.
 
-This follows GaussianDream's static encoder path: preserve the 16x16 spatial
-token grid and apply only a learned linear projection into the VLA hidden size.
-The first LingBot stage intentionally consumes one agent/top camera view.
+This follows the GaussianDream projection path: preserve the native VGGT
+spatial grid (16x16 for the legacy static branch, 32x32 for the world-model
+future branch) and apply only a learned linear projection into the VLA hidden
+size. The first LingBot stage consumes one agent/top camera view.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ class Gaussian3DPrefixAdapter(nn.Module):
         self.to_llm = nn.Linear(self.feature_dim, int(llm_dim))
 
     def forward(self, view_features: Tensor, key_padding_mask=None) -> Tensor:
-        """Return [B,256,llm_dim] from [B,V,256,feature_dim] or [B,256,D]."""
+        """Return [B,N,llm_dim] from [B,V,N,feature_dim] or [B,N,D]."""
         del key_padding_mask
         if view_features.ndim == 4:
             _, views, _, dim = view_features.shape

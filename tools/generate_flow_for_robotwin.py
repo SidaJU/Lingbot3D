@@ -4,7 +4,7 @@
 For each frame t we generate flow from t to t+future_stride (default 49 frames,
 matching chunk_size=50, fps=50 in robotwin_4d_topview.yaml):
 
-  flow_2d [T, H, W, 2], flow_3d [T, H, W, 3], valid_mask [T, H, W]
+  flow_2d [T, K, H, W, 2], flow_3d [T, K, H, W, 3], valid_mask [T, K, H, W]
 
 The sidecar is aligned by frame_index: index f stores the t=f -> f+stride flow.
 The last ``stride`` frames of each episode have zero flow and zero valid mask.
@@ -55,6 +55,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dataset", action="append", default=None,
                    help="Dataset name(s); default reads data/training_data/robotwin_a10080.txt")
     p.add_argument("--future-stride", type=int, default=49)
+    p.add_argument("--future-horizon", type=int, default=5)
     p.add_argument("--depth-offset", type=float, default=1.0)
     p.add_argument("--max-depth", type=float, default=8.0)
     p.add_argument("--min-depth", type=float, default=0.05)
@@ -170,28 +171,34 @@ def process_episode(name: str, episode: int, ds_root: Path, depth_root: Path,
     K = CameraMetadataIndex(camera_root / name).for_resized_frame(episode, 0, CAMERA_NAME, IMAGE_SIZE)["intrinsic_cv"]
 
     stride = args.future_stride
-    f2 = np.zeros((n_frames, *IMAGE_SIZE[::-1], 2), dtype=np.float32)
-    f3 = np.zeros((n_frames, *IMAGE_SIZE[::-1], 3), dtype=np.float32)
-    mask = np.zeros((n_frames, *IMAGE_SIZE[::-1]), dtype=bool)
+    horizon = max(1, int(args.future_horizon))
+    f2 = np.zeros((n_frames, horizon, *IMAGE_SIZE[::-1], 2), dtype=np.float32)
+    f3 = np.zeros((n_frames, horizon, *IMAGE_SIZE[::-1], 3), dtype=np.float32)
+    mask = np.zeros((n_frames, horizon, *IMAGE_SIZE[::-1]), dtype=bool)
     t0 = time.time()
-    for fr in range(n_frames - stride):
-        f2i, f3i, vi = compute_pair(
-            rgb_by_frame[fr], rgb_by_frame[fr + stride],
-            depths[fr], depths[fr + stride], K, args,
-        )
-        f2[fr], f3[fr], mask[fr] = f2i, f3i, vi
+    for fr in range(n_frames):
+        for horizon_idx in range(horizon):
+            target_frame = fr + stride * (horizon_idx + 1)
+            if target_frame >= n_frames:
+                continue
+            f2i, f3i, vi = compute_pair(
+                rgb_by_frame[fr], rgb_by_frame[target_frame],
+                depths[fr], depths[target_frame], K, args,
+            )
+            f2[fr, horizon_idx], f3[fr, horizon_idx], mask[fr, horizon_idx] = f2i, f3i, vi
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out_path, flow_2d=f2, flow_3d=f3, valid_mask=mask,
-                        intrinsics=K, future_stride=np.array(stride),
+                        intrinsics=K, future_stride=np.array(stride), future_horizon=np.array(horizon),
                         depth_offset=np.array(args.depth_offset),
                         schema_version=np.array(SCHEMA_VERSION, dtype=np.int32))
     return {
         "episode": episode,
         "frames": n_frames,
-        "pairs": n_frames - stride,
-        "valid_ratio": float(mask[:max(1, n_frames - stride)].mean()),
-        "flow3d_abs_mean": float(np.abs(f3[:max(1, n_frames - stride)]).mean()),
+        "pairs": max(0, n_frames - stride),
+        "future_horizon": horizon,
+        "valid_ratio": float(mask.mean()),
+        "flow3d_abs_mean": float(np.abs(f3).mean()),
         "seconds": round(time.time() - t0, 2),
     }
 
@@ -205,7 +212,7 @@ def main() -> None:
             n_ep = min(n_ep, args.episodes)
         manifest = {"format": "robotwin-pseudo-scene-flow", "dataset": name,
                     "cameras": [CAMERA_NAME], "target_size": list(IMAGE_SIZE[::-1]),
-                    "future_stride": args.future_stride, "episodes": []}
+                    "future_stride": args.future_stride, "future_horizon": max(1, args.future_horizon), "episodes": []}
         for ep in range(n_ep):
             try:
                 info = process_episode(name, ep, args.datasets_root, args.depth_root,

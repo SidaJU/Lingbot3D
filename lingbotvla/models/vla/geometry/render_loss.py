@@ -99,11 +99,29 @@ def _ssim_loss(prediction: torch.Tensor, target: torch.Tensor, window_size: int 
     return torch.clamp((1.0 - ssim_map) / 2.0, 0.0, 1.0).mean()
 
 
+def _ssim_map(prediction: torch.Tensor, target: torch.Tensor, window_size: int = 3) -> torch.Tensor:
+    """Return the per-pixel D-SSIM map used by GaussianDream motion weights."""
+    padding = window_size // 2
+    prediction = F.pad(prediction, (padding, padding, padding, padding), mode="reflect")
+    target = F.pad(target, (padding, padding, padding, padding), mode="reflect")
+    mu_pred = F.avg_pool2d(prediction, window_size, stride=1)
+    mu_target = F.avg_pool2d(target, window_size, stride=1)
+    sigma_pred = F.avg_pool2d(prediction.square(), window_size, stride=1) - mu_pred.square()
+    sigma_target = F.avg_pool2d(target.square(), window_size, stride=1) - mu_target.square()
+    sigma_cross = F.avg_pool2d(prediction * target, window_size, stride=1) - mu_pred * mu_target
+    c1, c2 = 0.01**2, 0.03**2
+    ssim_map = ((2 * mu_pred * mu_target + c1) * (2 * sigma_cross + c2)) / (
+        (mu_pred.square() + mu_target.square() + c1) * (sigma_pred + sigma_target + c2) + 1e-8
+    )
+    return torch.clamp((1.0 - ssim_map) / 2.0, 0.0, 1.0).mean(1, keepdim=True)
+
+
 def compute_rgb_render_loss(
     rendered_rgb: torch.Tensor,
     target_rgb: torch.Tensor,
     lpips_fn: Callable | None = None,
     lpips_weight: float = 0.0,
+    motion_weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute GaussianDream-style RGB reconstruction loss.
 
@@ -116,9 +134,20 @@ def compute_rgb_render_loss(
         raise ValueError(f"RGB shape mismatch: {rendered_rgb.shape} vs {target_rgb.shape}")
     rendered_rgb = rendered_rgb.float()
     target_rgb = target_rgb.float().detach()
-    ssim = _ssim_loss(rendered_rgb, target_rgb)
-    l1 = F.l1_loss(rendered_rgb, target_rgb)
-    base_loss = 0.85 * ssim + 0.15 * l1
+    if motion_weight is None:
+        ssim = _ssim_loss(rendered_rgb, target_rgb)
+        l1 = F.l1_loss(rendered_rgb, target_rgb)
+        base_loss = 0.85 * ssim + 0.15 * l1
+    else:
+        weights = motion_weight.to(device=rendered_rgb.device, dtype=rendered_rgb.dtype)
+        if weights.ndim == 3:
+            weights = weights.unsqueeze(1)
+        if weights.shape[-2:] != rendered_rgb.shape[-2:]:
+            weights = F.interpolate(weights, size=rendered_rgb.shape[-2:], mode="bilinear", align_corners=False)
+        weights = weights.clamp_min(1e-6)
+        l1_map = (rendered_rgb - target_rgb).abs().mean(1, keepdim=True)
+        photo_map = 0.85 * _ssim_map(rendered_rgb, target_rgb) + 0.15 * l1_map
+        base_loss = (photo_map * weights).sum() / weights.sum().clamp_min(1e-6)
     if lpips_fn is None or lpips_weight <= 0.0:
         return base_loss
     lpips_pred = (rendered_rgb.clamp(0.0, 1.0) * 2.0 - 1.0).contiguous()

@@ -228,16 +228,17 @@ def _select_rgb_image(rgb_images, sample_idx):
             return _tensor_rgb_to_pil(item)
         return Image.fromarray(np.asarray(item)).convert("RGB")
     if torch.is_tensor(rgb_images):
-        if rgb_images.ndim == 5:
-            if sample_idx >= rgb_images.shape[0]:
-                return None
-            return _tensor_rgb_to_pil(rgb_images[sample_idx, 0])
-        if rgb_images.ndim == 4:
-            if sample_idx >= rgb_images.shape[0]:
-                return None
-            return _tensor_rgb_to_pil(rgb_images[sample_idx])
         if rgb_images.ndim == 3:
             return _tensor_rgb_to_pil(rgb_images)
+        if rgb_images.ndim < 3:
+            raise ValueError(f"RGB image tensor must have at least 3 dims, got {tuple(rgb_images.shape)}")
+        if sample_idx >= rgb_images.shape[0]:
+            return None
+        item = rgb_images[sample_idx]
+        # Handles [V,C,H,W], [T,V,C,H,W], and deeper future-image stacks.
+        while item.ndim > 3:
+            item = item[0]
+        return _tensor_rgb_to_pil(item)
     return Image.fromarray(np.asarray(rgb_images)).convert("RGB")
 
 def _resize_rgb_for_panel(image, target_size):

@@ -180,9 +180,6 @@ train:
   gaussian_depth_min: 0.05
   gaussian_depth_max: 8.0
   # Official GaussianDream applies L1 directly to raw DA2 depth output.
-  gaussian_depth_target_is_disparity: false
-  gaussian_depth_target_metric_max: 8.0
-  gaussian_depth_target_disparity_offset: 1.0
   gaussian_depth_scale_align: false
   # GaussianDream uses optional VGG LPIPS with weight 0.1. Enable only after
   # `pip install lpips` succeeds on the training machine.

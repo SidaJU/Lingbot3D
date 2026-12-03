@@ -133,6 +133,7 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_vggt_image_size: int = 518,
         gaussian_vggt_feature_dim: int = 2048,
         gaussian_vggt_output_grid: int = 32,
+        gaussian_token_allocation: str = "disabled",
         gaussian_vggt_freeze: bool = True,
         gaussian_vggt_use_lora: bool = True,
         gaussian_vggt_lora_rank: int = 8,
@@ -194,6 +195,12 @@ class LingbotVLAConfig(PretrainedConfig):
         self.gaussian_vggt_image_size = gaussian_vggt_image_size
         self.gaussian_vggt_feature_dim = gaussian_vggt_feature_dim
         self.gaussian_vggt_output_grid = gaussian_vggt_output_grid
+        self.gaussian_token_allocation = gaussian_token_allocation
+        if gaussian_token_allocation != "disabled":
+            if not enable_gaussian_3d:
+                raise ValueError("Gaussian token allocation requires enable_gaussian_3d")
+            if gaussian_vggt_output_grid ** 2 != gaussian_num_tokens:
+                raise ValueError("Gaussian token allocation requires output_grid**2 == gaussian_num_tokens")
         self.gaussian_vggt_freeze = gaussian_vggt_freeze
         self.gaussian_vggt_use_lora = gaussian_vggt_use_lora
         self.gaussian_vggt_lora_rank = gaussian_vggt_lora_rank

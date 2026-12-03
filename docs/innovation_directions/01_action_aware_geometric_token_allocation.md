@@ -1,6 +1,36 @@
 # 方向一：操作驱动的几何 token 分配
 
-## 针对当前项目的落地方式（2026-12-03，`2d12803`）
+## 基于 feat/3d-gaussian-lora 的实现与训练
+
+实验分支 `3Dbase2-Action_Aware_Geometric_Token_Allocation` 从静态基线 `744dfbb` 创建。它在 VGGT 最后一层的顶视 patch 网格上做局部加权池化。每个输出槽继续覆盖原均匀池化的空间范围，按行列输出 32×32 个 token。几何分数来自相邻 VGGT 特征的局部差异。动作条件分数由当前归一化关节与夹爪状态、有效指令 token 的平均嵌入和每个视觉 patch 共同计算。现有重建损失和阶段二动作模仿损失都能训练这条分支。训练与部署使用同一种观测，保留原单帧输入和损失配置。[局部加权池化与条件打分](../../lingbotvla/models/vla/geometry/gaussian_prefix.py)
+
+在已配置好权重和 RoboTwin 数据的训练机器上，从新分支目录运行。以下命令使用同一份六卡训练配置，按顺序启动三个独立实验。只跑主对照时使用列表 `uniform action`。训练日志由原启动脚本写入 `log.txt`，每组结束后将它保存在该组输出目录。
+
+```bash
+export PYTHONHASHSEED=42
+for mode in uniform geometry action; do
+  out="./runs/robotwin_token_allocation_${mode}_seed42"
+  mkdir -p "$out"
+  bash train.sh tasks/vla/train_lingbotvla.py \
+    configs/vla/robotwin/robotwin_4d_topview.yaml \
+    --data.data_name multi \
+    --train.seed 42 \
+    --train.enable_resume false \
+    --train.gaussian_token_allocation "$mode" \
+    --train.output_dir "$out"
+  cp log.txt "$out/launcher.log"
+done
+```
+
+| 模式 | 池化 |
+|---|---|
+| `uniform` | 使用原始均匀池化。与其余实验模式构建相同的模块，打分模块冻结且旁路。 |
+| `geometry` | 只按固定的局部几何特征差异池化。 |
+| `action` | 使用相同几何分数，再由状态和指令调节局部 patch 权重。 |
+
+原 YAML 的默认 `disabled` 路径兼容已有基线权重。本轮比较使用上表的等结构实验模式，从同一预训练权重重新训练，保持数据、初始化种子、训练阶段、推理精度和动作执行长度一致。续训时使用同一输出目录和模式。评测时使用各自导出的 `hf_ckpt` 及同一 run 的 `lingbotvla_cli.yaml`，部署入口从中还原模式。对同一组 RoboTwin clean/randomized 场景种子比较逐任务成功率和推理延迟。第三组比第二组的增益用于判断动作条件是否提供额外价值。仓库基础环境和路径参见[训练入口](../../README.md)与[数据和权重布局](../../data/README.md)。
+
+## feat/world-model 分支的早期调研（`2d12803`）
 
 **当前代码能改哪里。** 训练时 VGGT 同时编码顶视历史帧和当前帧。第 11、17、23 层的特征分别池化到 32×32，MTA 融合后取最后一个时间位置生成 `Z_GD`。想改变动作专家收到的空间信息，应在这些多层特征的池化处做局部采样。每个输出槽仍对应固定行列和位置编码。直接把无序 top-k 特征 reshape 成网格，会把原本不相邻的点放进同一个卷积邻域。[MTA 输入池化](https://github.com/SidaJU/Lingbot3D/blob/2d128034d9642e6c93739fbfc480467ba06f0f47/lingbotvla/models/vla/geometry/vggt_adapter.py#L364) · [前缀生成](https://github.com/SidaJU/Lingbot3D/blob/2d128034d9642e6c93739fbfc480467ba06f0f47/lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py#L828)
 

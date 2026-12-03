@@ -543,6 +543,9 @@ class FlowMatchingV2(FlowMatchingV1):
                 num_tokens=self.gaussian_num_tokens,
                 llm_dim=vlm_hidden_size,
                 num_heads=int(getattr(self.config, "gaussian_adapter_heads", 8)),
+                allocation=getattr(self.config, "gaussian_token_allocation", "disabled"),
+                state_dim=self.config.max_state_dim,
+                output_grid=int(getattr(self.config, "gaussian_vggt_output_grid", 32)),
             )
             self.gaussian_decoder = GaussianParameterDecoder(
                 hidden_dim=vlm_hidden_size,
@@ -615,6 +618,7 @@ class FlowMatchingV2(FlowMatchingV1):
         lang_masks,
         image_grid_thw=None,
         gaussian_rgb_images=None,
+        gaussian_state=None,
     ):
         if image_grid_thw is None:
             raise ValueError("LingbotVlaV2Policy requires image_grid_thw from the Qwen3-VL image processor.")
@@ -700,18 +704,24 @@ class FlowMatchingV2(FlowMatchingV1):
                 raise ValueError(
                     "Gaussian 3D training requires raw multi-view RGB images for the VGGT aggregator"
                 )
+            pool_in_vggt = self.gaussian_3d_adapter.allocation in {"disabled", "uniform"}
             want_depth = bool(getattr(self.config, "gaussian_use_vggt_depth_target", False)) and self.training
             if want_depth:
                 vggt_features, vggt_depth, vggt_depth_conf = self.gaussian_vggt(
-                    gaussian_rgb_images, return_depth=True
+                    gaussian_rgb_images, return_depth=True, pool=pool_in_vggt
                 )
                 self._gaussian_vggt_depth = vggt_depth.detach() if vggt_depth is not None else None
                 self._gaussian_vggt_depth_conf = vggt_depth_conf.detach() if vggt_depth_conf is not None else None
             else:
-                vggt_features = self.gaussian_vggt(gaussian_rgb_images)
+                vggt_features = self.gaussian_vggt(gaussian_rgb_images, pool=pool_in_vggt)
                 self._gaussian_vggt_depth = None
                 self._gaussian_vggt_depth_conf = None
-            gaussian_3d_tokens = self.gaussian_3d_adapter(vggt_features).to(dtype=embed_dtype)
+            gaussian_3d_tokens = self.gaussian_3d_adapter(
+                vggt_features,
+                state=gaussian_state,
+                language_embeddings=lang_emb,
+                language_mask=lang_masks,
+            ).to(dtype=embed_dtype)
         # [SIDA--]
 
         if (self.use_depth_align or self.enable_gaussian_3d) and self.align_type == "query":
@@ -1395,6 +1405,7 @@ class FlowMatchingV2(FlowMatchingV1):
             lang_masks,
             image_grid_thw=image_grid_thw,
             gaussian_rgb_images=render_target_images,
+            gaussian_state=state,
         )
         time_embs, suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(
             state, x_t, time
@@ -1574,6 +1585,7 @@ class FlowMatchingV2(FlowMatchingV1):
             lang_masks,
             image_grid_thw=image_grid_thw,
             gaussian_rgb_images=gaussian_rgb_images,
+            gaussian_state=state,
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
 

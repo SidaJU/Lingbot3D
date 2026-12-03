@@ -117,7 +117,7 @@ def _is_vggt_lora_parameter(name: str) -> bool:
 
 
 class VGGTFeatureEncoder(nn.Module):
-    """Run VGGT and return ``[B,V,G*G,D]`` spatial tokens."""
+    """Run VGGT and return pooled or dense spatial patches as ``[B,V,N,D]``."""
 
     def __init__(
         self,
@@ -289,7 +289,7 @@ class VGGTFeatureEncoder(nn.Module):
         self._apply_trainability()
         return dict(self.load_check)
 
-    def forward(self, images: Tensor, return_depth: bool = False):
+    def forward(self, images: Tensor, return_depth: bool = False, *, pool: bool = True):
         if images.ndim != 5 or images.shape[2] != 3:
             raise ValueError(f"VGGT expects [B,V,3,H,W] RGB images, got {tuple(images.shape)}")
         images = images.float()
@@ -345,20 +345,21 @@ class VGGTFeatureEncoder(nn.Module):
         side = int(math.sqrt(patches))
         if side * side != patches:
             raise ValueError(f"VGGT patch count must form a square grid, got {patches}")
-        features = features.reshape(batch * views, side, side, features.shape[-1]).permute(0, 3, 1, 2)
-        features = F.adaptive_avg_pool2d(features, (self.output_grid, self.output_grid))
-        pooled_features = features.flatten(2).transpose(1, 2).reshape(batch, views, self.output_grid**2, -1)
+        if pool:
+            features = features.reshape(batch * views, side, side, features.shape[-1]).permute(0, 3, 1, 2)
+            features = F.adaptive_avg_pool2d(features, (self.output_grid, self.output_grid))
+            features = features.flatten(2).transpose(1, 2).reshape(batch, views, self.output_grid**2, -1)
         if not return_depth:
-            return pooled_features
+            return features
         if not self.use_depth:
-            return pooled_features, None, None
+            return features, None, None
 
         # FSDP mixed precision can leave DPTHead parameters split between FP32
         # and BF16. Keep the whole depth head in FP32; the aggregator remains
         # BF16 so patch embedding/conv inputs match.
         depth_head = getattr(self.encoder, "depth_head", None)
         if depth_head is None:
-            return pooled_features, None, None
+            return features, None, None
         for param in depth_head.parameters():
             if param.dtype != torch.float32:
                 param.data = param.data.float()
@@ -369,5 +370,5 @@ class VGGTFeatureEncoder(nn.Module):
             depth, depth_conf = depth_head(
                 aggregated_tokens, images=images, patch_start_idx=patch_start
             )
-        return pooled_features, depth, depth_conf
+        return features, depth, depth_conf
 # [SIDA--]

@@ -162,7 +162,7 @@ class VLADataset(Dataset):
         robot_config_root,
         config=None,
         processor=None,
-        video_backend = 'torchcodec',
+        video_backend = 'pyav',
         chunk_size = 50,
         image_size = (224, 224),
         do_nomalize = True,
@@ -214,7 +214,7 @@ class VLADataset(Dataset):
             root=lerobot_root,
             image_transforms=Resize(image_size),
             delta_timestamps=merged_delta,
-            load_image=load_image
+            video_backend=video_backend,
         )
 
         expected_episode_lengths = [

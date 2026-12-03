@@ -1217,6 +1217,16 @@ class FlowMatchingV2(FlowMatchingV1):
             selected = F.interpolate(selected, size=reference.shape[-2:], mode="bilinear", align_corners=False)
         return selected
 
+    @staticmethod
+    def _future_depth_valid_mask(target: Tensor) -> Tensor:
+        """Validity mask for future depth targets.
+
+        The loader pads out-of-range future horizons with zeros, while real DA2
+        depth is clamped to [min_depth, 8].  Therefore non-positive target pixels
+        are invalid and must not contribute to future-depth losses.
+        """
+        return (target.detach() > 0.0).to(dtype=target.dtype)
+
     def _build_gaussian_temporal_images(self, current_images, past_images=None, past_valid=None):
         """Build the official GaussianDream context stack [B,T,3,H,W].
 
@@ -1991,20 +2001,25 @@ class FlowMatchingV2(FlowMatchingV1):
                         future_gaussian_depth_targets, horizon_idx, future_params.future_depth_aux
                     )
                     if aux_depth_target is not None:
+                        aux_valid = self._future_depth_valid_mask(aux_depth_target)
+                        aux_diff = (
+                            future_params.future_depth_aux.float() - aux_depth_target
+                        ).abs() * aux_valid
                         depth_terms.append(
-                            horizon_weights[horizon_idx] * F.l1_loss(
-                                future_params.future_depth_aux.float(), aux_depth_target
-                            )
+                            horizon_weights[horizon_idx] * aux_diff.sum() / aux_valid.sum().clamp_min(1.0)
                         )
                 if future_params.depth_map is not None and future_gaussian_depth_targets is not None:
                     rendered_depth_target = self._gaussian_prepare_gaussian_depth_target(
                         future_gaussian_depth_targets, horizon_idx, future_params.depth_map
                     )
                     if rendered_depth_target is not None:
+                        rendered_valid = self._future_depth_valid_mask(rendered_depth_target)
                         rendered_depth_terms.append(
                             horizon_weights[horizon_idx] * compute_gaussian_depth_loss(
                                 future_params.depth_map,
                                 rendered_depth_target,
+                                confidence=rendered_valid,
+                                conf_threshold=0.5,
                                 min_depth=float(getattr(self.config, "gaussian_depth_min", 0.05)),
                                 max_depth=float(getattr(self.config, "gaussian_depth_max", 8.0)),
                                 scale_align=bool(getattr(self.config, "gaussian_depth_scale_align", False)),

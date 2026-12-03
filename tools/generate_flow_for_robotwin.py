@@ -12,7 +12,8 @@ The last ``stride`` frames of each episode have zero flow and zero valid mask.
 Method (mirrors GaussianDream generate_libero_pseudo_scene_flow.py but adapted
 to our DA2 pseudo-depth sidecars):
   1. Farneback 2D optical flow between RGB(t) and RGB(t+stride).
-  2. DA2 disparity -> metric-like depth via 8/(disp+offset), clamped to [0.05, 8].
+  2. Use the stored raw DA2 depth directly (near-large/far-small), clamped to
+     [0.05, 8]; do NOT invert it as disparity again.
   3. Warp depth(t+stride) by the 2D flow (bilinear).
   4. Backproject both frames with the per-episode camera_top intrinsics.
   5. flow_3d = points(t+stride) - points(t).
@@ -56,7 +57,8 @@ def parse_args() -> argparse.Namespace:
                    help="Dataset name(s); default reads data/training_data/robotwin_a10080.txt")
     p.add_argument("--future-stride", type=int, default=49)
     p.add_argument("--future-horizon", type=int, default=5)
-    p.add_argument("--depth-offset", type=float, default=1.0)
+    p.add_argument("--depth-offset", type=float, default=1.0,
+                   help="Deprecated: raw DA2 sidecars are used directly, no disparity inversion")
     p.add_argument("--max-depth", type=float, default=8.0)
     p.add_argument("--min-depth", type=float, default=0.05)
     p.add_argument("--max-flow-3d", type=float, default=1.0)
@@ -93,8 +95,10 @@ def farneback(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return cv2.calcOpticalFlowFarneback(a, b, None, 0.5, 3, 21, 3, 5, 1.2, 0).astype(np.float32)
 
 
-def disp_to_metric(disp: np.ndarray, offset: float, min_d: float, max_d: float) -> np.ndarray:
-    return np.clip(max_d / (np.nan_to_num(disp.astype(np.float32), nan=0.0, posinf=max_d, neginf=0.0) + offset), min_d, max_d)
+def sanitize_depth(depth: np.ndarray, min_d: float, max_d: float) -> np.ndarray:
+    """Clamp stored raw DA2 depth; sidecars already use near-large/far-small depth."""
+    clean = np.nan_to_num(depth.astype(np.float32), nan=min_d, posinf=max_d, neginf=min_d)
+    return np.clip(clean, min_d, max_d)
 
 
 def remap_depth(depth: np.ndarray, wx: np.ndarray, wy: np.ndarray) -> np.ndarray:
@@ -109,7 +113,7 @@ def compute_pair(rgb_t: np.ndarray, rgb_t1: np.ndarray,
     f01 = farneback(g0, g1)
     f10 = farneback(g1, g0)
 
-    yy, xx = np.meshgrid(np.arange(H, dtype=np.float32), np.arange(W, dtype=np.float32), indexing="xy")
+    xx, yy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32), indexing="xy")
     wx = xx + f01[..., 0]
     wy = yy + f01[..., 1]
 
@@ -118,8 +122,8 @@ def compute_pair(rgb_t: np.ndarray, rgb_t1: np.ndarray,
     b01_y = cv2.remap(f10[..., 1], wx, wy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     fb_err = np.sqrt((f01[..., 0] + b01_x) ** 2 + (f01[..., 1] + b01_y) ** 2)
 
-    d0 = disp_to_metric(depth_t, args.depth_offset, args.min_depth, args.max_depth)
-    d1 = disp_to_metric(depth_t1, args.depth_offset, args.min_depth, args.max_depth)
+    d0 = sanitize_depth(depth_t, args.min_depth, args.max_depth)
+    d1 = sanitize_depth(depth_t1, args.min_depth, args.max_depth)
     d1w = remap_depth(d1, wx, wy)
 
     fx, fy = float(K[0, 0]), float(K[1, 1])

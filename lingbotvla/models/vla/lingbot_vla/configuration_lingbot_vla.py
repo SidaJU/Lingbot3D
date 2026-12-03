@@ -98,7 +98,7 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_num_tokens: int = 256,
         gaussian_world_model: bool = False,
         gaussian_mta_heads: int = 8,
-        gaussian_mta_layers: int = 3,
+        gaussian_mta_layers: int = 12,
         gaussian_future_depth_loss_weight: float = 0.05,
         gaussian_flow_loss_weight: float = 0.0,
         gaussian_future_prediction_horizon: int = 5,

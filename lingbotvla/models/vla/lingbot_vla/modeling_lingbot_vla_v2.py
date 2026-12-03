@@ -1,4 +1,5 @@
 import einops
+import math
 import os
 import torch
 from torch import Tensor, nn
@@ -55,6 +56,23 @@ from lingbotvla.models.vla.geometry import (
     VGGTFeatureEncoder,
 )
 from lingbotvla.models.vla.geometry.temporal_mta import MotionAwareTemporalEncoder, flow_supervision_loss
+
+
+def _create_2d_sinusoidal_encoding(height: int, width: int, embed_dim: int) -> torch.Tensor:
+    """Official GaussianDream 2D sinusoidal positional encoding for the Z_GD grid."""
+    y_pos = torch.arange(height).unsqueeze(1).float()
+    x_pos = torch.arange(width).unsqueeze(0).float()
+    y_grid = y_pos.expand(height, width)
+    x_grid = x_pos.expand(height, width)
+    half_dim = embed_dim // 4
+    div_term = torch.exp(torch.arange(0, half_dim).float() * -(math.log(10000.0) / half_dim))
+    pe = torch.zeros(height, width, embed_dim)
+    pe[:, :, 0:half_dim] = torch.sin(y_grid.unsqueeze(-1) * div_term)
+    pe[:, :, half_dim:2 * half_dim] = torch.cos(y_grid.unsqueeze(-1) * div_term)
+    pe[:, :, 2 * half_dim:3 * half_dim] = torch.sin(x_grid.unsqueeze(-1) * div_term)
+    pe[:, :, 3 * half_dim:4 * half_dim] = torch.cos(x_grid.unsqueeze(-1) * div_term)
+    return pe
+
 
 try:
     from dinov3.hub.backbones import dinov3_vitb16
@@ -575,11 +593,19 @@ class FlowMatchingV2(FlowMatchingV1):
             # lazily on first forward: model construction may happen under the
             # meta device, which cannot be moved to CUDA afterwards.
             self._gaussian_lpips_holder = []
+            self.gaussian_temporal_context_offsets = tuple(
+                int(v) for v in getattr(self.config, "gaussian_temporal_context_offsets", (0,))
+            )
+            self._gaussian_temporal_frame_count = max(1, len(self.gaussian_temporal_context_offsets))
+            self.future_mta_layer_keys = tuple(
+                getattr(self.gaussian_vggt, "mta_layer_keys", (1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23))
+            )
             if self.gaussian_world_model:
                 self.gaussian_mta = MotionAwareTemporalEncoder(
                     embed_dim=512,
                     num_heads=int(getattr(self.config, "gaussian_mta_heads", 8)),
-                    num_layers=int(getattr(self.config, "gaussian_mta_layers", 3)),
+                    num_layers=len(self.future_mta_layer_keys),
+                    max_temporal_frames=self._gaussian_temporal_frame_count,
                 )
                 self.gaussian_future_query_to_mta = nn.Linear(vlm_hidden_size, 512)
                 self.gaussian_mta_to_future = nn.Linear(512, vlm_hidden_size)
@@ -589,10 +615,22 @@ class FlowMatchingV2(FlowMatchingV1):
                 self.gaussian_future_spatial_pos = nn.Parameter(
                     torch.randn(1, self.gaussian_num_tokens, vlm_hidden_size) * 0.02
                 )
+                grid_size = int(math.isqrt(self.gaussian_num_tokens))
+                if grid_size * grid_size != self.gaussian_num_tokens:
+                    raise ValueError(f"gaussian_num_tokens must be square, got {self.gaussian_num_tokens}")
+                sinusoidal = _create_2d_sinusoidal_encoding(grid_size, grid_size, vlm_hidden_size)
+                self.register_buffer(
+                    "gaussian_future_spatial_sinusoidal",
+                    sinusoidal.reshape(1, self.gaussian_num_tokens, vlm_hidden_size),
+                    persistent=False,
+                )
             else:
                 self.gaussian_mta = None
                 self.gaussian_future_query_to_mta = None
                 self.gaussian_mta_to_future = None
+                self.gaussian_future_query_tokens = None
+                self.gaussian_future_spatial_pos = None
+                self.gaussian_future_spatial_sinusoidal = None
         else:
             self.gaussian_vggt = None
             self.gaussian_3d_adapter = None
@@ -644,6 +682,7 @@ class FlowMatchingV2(FlowMatchingV1):
         lang_masks,
         image_grid_thw=None,
         gaussian_rgb_images=None,
+        gaussian_temporal_rgb_images=None,
         future_gaussian_rgb_images=None,
     ):
         if image_grid_thw is None:
@@ -734,14 +773,25 @@ class FlowMatchingV2(FlowMatchingV1):
                     "Gaussian 3D training requires raw multi-view RGB images for the VGGT aggregator"
                 )
             want_depth = bool(getattr(self.config, "gaussian_use_vggt_depth_target", False)) and self.training
+            vggt_input = gaussian_rgb_images
+            use_temporal_vggt = False
+            if self.gaussian_world_model:
+                # Official GaussianDream feeds the packed context stack
+                # [context..., current] into VGGT and reads MTA taps with shape
+                # [B, T, 1024, 512].  At inference history may be unavailable;
+                # repeat the current frame exactly like the official encoder.
+                if gaussian_temporal_rgb_images is None:
+                    gaussian_temporal_rgb_images = self._build_gaussian_temporal_images(gaussian_rgb_images)
+                vggt_input = gaussian_temporal_rgb_images
+                use_temporal_vggt = True
             if want_depth:
                 vggt_features, vggt_depth, vggt_depth_conf = self.gaussian_vggt(
-                    gaussian_rgb_images, return_depth=True
+                    vggt_input, return_depth=True, temporal=use_temporal_vggt
                 )
                 self._gaussian_vggt_depth = vggt_depth.detach() if vggt_depth is not None else None
                 self._gaussian_vggt_depth_conf = vggt_depth_conf.detach() if vggt_depth_conf is not None else None
             else:
-                vggt_features = self.gaussian_vggt(gaussian_rgb_images)
+                vggt_features = self.gaussian_vggt(vggt_input, temporal=use_temporal_vggt)
                 self._gaussian_vggt_depth = None
                 self._gaussian_vggt_depth_conf = None
             if self.gaussian_world_model:
@@ -749,7 +799,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 # single GaussianDream prefix Z_GD. Both the current reconstruction
                 # head and the future prediction head decode from this one segment.
                 current_taps = getattr(self.gaussian_vggt, "last_mta_features", {}) or {}
-                keys = tuple(getattr(self, "future_mta_layer_keys", (11, 17, 23)))
+                keys = tuple(self.future_mta_layer_keys)
                 if (
                     self.gaussian_mta is None
                     or self.gaussian_future_query_to_mta is None
@@ -762,8 +812,11 @@ class FlowMatchingV2(FlowMatchingV1):
                         f"{keys}; available taps={tuple(sorted(current_taps))}"
                     )
                 tap_frames = min(int(current_taps[key].shape[1]) for key in keys)
-                if tap_frames <= 0:
-                    raise RuntimeError("VGGT MTA taps contain no temporal frames")
+                expected_frames = int(getattr(self, "_gaussian_temporal_frame_count", tap_frames))
+                if tap_frames != expected_frames:
+                    raise RuntimeError(
+                        f"GaussianDream MTA frame mismatch: expected {expected_frames}, got {tap_frames}"
+                    )
                 layer_features = [current_taps[key][:, :tap_frames] for key in keys]
                 batch_size = layer_features[0].shape[0]
                 query = self.gaussian_future_query_tokens.to(
@@ -777,6 +830,9 @@ class FlowMatchingV2(FlowMatchingV1):
                 z_gd = z_gd + self.gaussian_future_spatial_pos.to(
                     device=z_gd.device, dtype=z_gd.dtype
                 )
+                sinusoidal = getattr(self, "gaussian_future_spatial_sinusoidal", None)
+                if sinusoidal is not None:
+                    z_gd = z_gd + sinusoidal.to(device=z_gd.device, dtype=z_gd.dtype)
                 gaussian_3d_tokens = z_gd
                 # Legacy attribute names are kept for the shared decoding path.
                 self._gaussian_future_tokens = z_gd
@@ -868,6 +924,7 @@ class FlowMatchingV2(FlowMatchingV1):
                     False,
                 ),
                 use_gs_3d=self.enable_gaussian_3d,
+                gs_3d_last=bool(self.gaussian_world_model),
             ):
                 if segment_name == "language":
                     _append(
@@ -940,9 +997,13 @@ class FlowMatchingV2(FlowMatchingV1):
         if getattr(self.config, "vlm_causal", False):
             att_masks = torch.ones((bsize, embs.shape[1]), device=device, dtype=torch.bool)
         else:
-            # Z_GD stays inside the ordinary bidirectional prefix; no extra
-            # causal boundary is introduced for a separate future block.
             att_masks = torch.zeros((bsize, embs.shape[1]), device=device, dtype=torch.bool)
+            # Official GaussianDream puts the Z_GD/future block behind a prefix-LM
+            # boundary: it reads image/language/query tokens, while those tokens
+            # cannot read it back. This protects static reconstruction features.
+            z_gd_start = getattr(self, "_gaussian_future_prefix_start", None)
+            if self.gaussian_world_model and z_gd_start is not None:
+                att_masks[:, int(z_gd_start)] = True
 
         flat_img_masks = einops.rearrange(img_masks, "b n -> (b n)")
         rope_grid_thw = flat_grid_thw[flat_img_masks]
@@ -977,32 +1038,29 @@ class FlowMatchingV2(FlowMatchingV1):
         suffix_position_ids = suffix_1d.unsqueeze(0).expand(3, -1, -1)
         return torch.cat([prefix_position_ids, suffix_position_ids], dim=-1)
 
-    def _current_depth_task_tokens(self, hidden_states, num_images=3):
-        query_spans = prefix_query_token_spans(
-            prefix_len=hidden_states.shape[1],
-            num_task_tokens=self.num_task_tokens,
-            use_depth_align=getattr(self, "use_depth_align", False),
-            use_future_depth=getattr(self, "use_future_depth", False),
-            use_future_video=getattr(self, "use_future_video", False),
-            use_future_video_cls=getattr(self, "use_future_video_cls", False),
-            use_future_video_patch=getattr(self, "use_future_video_patch", True),
-            future_video_share_future_depth_query=getattr(
-                self,
-                "future_video_share_future_depth_query",
-                False,
-            ),
-            use_gs_3d=getattr(self, "enable_gaussian_3d", False),
-            num_gs_tokens=getattr(self, "gaussian_num_tokens", 0),
-        )
-        start, end = query_spans["current_depth"]
-        return hidden_states[:, start:end, :]
+    def _block_suffix_to_future_video_if_enabled_(
+        self,
+        att_2d_masks,
+        suffix_row_start,
+        prefix_len,
+    ):
+        if not getattr(self, "block_suffix_to_future_video", False):
+            return att_2d_masks
+        spans = self._prefix_query_spans(prefix_len)
+        future_video_spans = [
+            spans[name] for name in ("future_video_cls", "future_video") if name in spans
+        ]
+        if not future_video_spans:
+            return att_2d_masks
+        start = min(item[0] for item in future_video_spans)
+        end = max(item[1] for item in future_video_spans)
+        att_2d_masks[:, suffix_row_start:, start:end] = False
+        return att_2d_masks
 
-    # [SIDA++] add by SidaZhu for extracting the post-VLM 3D prefix hidden span
-    def _gaussian_3d_task_tokens(self, hidden_states):
-        if not getattr(self, "enable_gaussian_3d", False):
-            raise RuntimeError("Gaussian 3D prefix is disabled")
-        query_spans = prefix_query_token_spans(
-            prefix_len=hidden_states.shape[1],
+    def _prefix_query_spans(self, prefix_len):
+        """Spans for the active prefix layout (world model uses last Z_GD block)."""
+        return prefix_query_token_spans(
+            prefix_len=prefix_len,
             num_task_tokens=self.num_task_tokens,
             use_depth_align=getattr(self, "use_depth_align", False),
             use_future_depth=getattr(self, "use_future_depth", False),
@@ -1012,9 +1070,21 @@ class FlowMatchingV2(FlowMatchingV1):
             future_video_share_future_depth_query=getattr(
                 self, "future_video_share_future_depth_query", False
             ),
-            use_gs_3d=True,
-            num_gs_tokens=self.gaussian_num_tokens,
+            use_gs_3d=getattr(self, "enable_gaussian_3d", False),
+            num_gs_tokens=getattr(self, "gaussian_num_tokens", 0),
+            gs_3d_last=bool(getattr(self, "gaussian_world_model", False)),
         )
+
+    def _current_depth_task_tokens(self, hidden_states, num_images=3):
+        query_spans = self._prefix_query_spans(hidden_states.shape[1])
+        start, end = query_spans["current_depth"]
+        return hidden_states[:, start:end, :]
+
+    # [SIDA++] add by SidaZhu for extracting the post-VLM 3D prefix hidden span
+    def _gaussian_3d_task_tokens(self, hidden_states):
+        if not getattr(self, "enable_gaussian_3d", False):
+            raise RuntimeError("Gaussian 3D prefix is disabled")
+        query_spans = self._prefix_query_spans(hidden_states.shape[1])
         start, end = query_spans["gs_3d"]
         return hidden_states[:, start:end, :]
     # [SIDA--]
@@ -1146,6 +1216,44 @@ class FlowMatchingV2(FlowMatchingV1):
         if selected.shape[-2:] != reference.shape[-2:]:
             selected = F.interpolate(selected, size=reference.shape[-2:], mode="bilinear", align_corners=False)
         return selected
+
+    def _build_gaussian_temporal_images(self, current_images, past_images=None, past_valid=None):
+        """Build the official GaussianDream context stack [B,T,3,H,W].
+
+        The stack is ordered oldest -> current.  Padded history frames are
+        replaced by the earliest valid history frame (or the current frame),
+        matching the official encoder's history padding behavior.
+        """
+        if current_images is None:
+            raise ValueError("Gaussian temporal stack requires current RGB images")
+        if current_images.ndim == 4:
+            current_images = current_images.unsqueeze(1)
+        if current_images.ndim != 5:
+            raise ValueError(f"current RGB must be [B,V,3,H,W], got {tuple(current_images.shape)}")
+        frame_count = max(1, int(getattr(self, "_gaussian_temporal_frame_count", 1)))
+        past_count = frame_count - 1
+        view_index = 0  # camera_top / agent view
+        current = current_images[:, view_index]
+        if past_count == 0 or past_images is None:
+            return current.unsqueeze(1).expand(-1, frame_count, -1, -1, -1).contiguous()
+        if past_images.ndim != 6:
+            raise ValueError(f"past RGB must be [B,V,P,3,H,W], got {tuple(past_images.shape)}")
+        past = past_images[:, view_index]  # [B,P,3,H,W]
+        if past_valid is not None and past_valid.ndim == 3:
+            valid = past_valid[:, view_index].bool()
+        else:
+            valid = torch.ones(past.shape[:2], dtype=torch.bool, device=past.device)
+        frames = []
+        for batch_idx in range(current.shape[0]):
+            history = past[batch_idx, valid[batch_idx]]
+            if history.shape[0] > past_count:
+                history = history[-past_count:]
+            if history.shape[0] < past_count:
+                pad_frame = history[0:1] if history.shape[0] > 0 else current[batch_idx:batch_idx + 1]
+                pad = pad_frame.expand(past_count - history.shape[0], -1, -1, -1)
+                history = torch.cat([pad, history], dim=0)
+            frames.append(torch.cat([history, current[batch_idx:batch_idx + 1]], dim=0))
+        return torch.stack(frames, dim=0).contiguous()
 
     def _gaussian_future_horizon_loss_weights(self, horizon: int, device, dtype) -> Tensor:
         """Official GaussianDream stage-1 gating and horizon curriculum."""
@@ -1612,6 +1720,14 @@ class FlowMatchingV2(FlowMatchingV1):
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
+        gaussian_temporal_images = None
+        if self.gaussian_world_model and render_target_images is not None:
+            gaussian_temporal_images = self._build_gaussian_temporal_images(
+                render_target_images,
+                gaussian_past_rgb_images,
+                gaussian_past_rgb_valid,
+            )
+
         (
             prefix_embs,
             prefix_pad_masks,
@@ -1626,6 +1742,7 @@ class FlowMatchingV2(FlowMatchingV1):
             lang_masks,
             image_grid_thw=image_grid_thw,
             gaussian_rgb_images=render_target_images,
+            gaussian_temporal_rgb_images=gaussian_temporal_images,
             future_gaussian_rgb_images=future_gaussian_rgb_images,
         )
         time_embs, suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(
@@ -1637,12 +1754,10 @@ class FlowMatchingV2(FlowMatchingV1):
         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
         prefix_len = prefix_pad_masks.shape[1]
         if self.block_future_depth_to_action:
-            att_2d_masks = block_suffix_to_fv_(
-                att_2d_masks,
-                suffix_row_start=prefix_len,
-                prefix_len=prefix_len,
-                num_task_tokens=self.num_task_tokens,
-            )
+            query_spans = self._prefix_query_spans(prefix_len)
+            if "future_depth" in query_spans:
+                fd_start, fd_end = query_spans["future_depth"]
+                att_2d_masks[:, prefix_len:, fd_start:fd_end] = False
 
         att_2d_masks = self._block_suffix_to_future_video_if_enabled_(
             att_2d_masks,
@@ -1680,20 +1795,7 @@ class FlowMatchingV2(FlowMatchingV1):
         future_start = getattr(self, "_gaussian_future_prefix_start", None)
         future_count = int(getattr(self, "_gaussian_future_token_count", 0))
         if self.gaussian_world_model and future_start is not None and future_count > 0:
-            gs_span = prefix_query_token_spans(
-                prefix_len=outputs_embeds.shape[1],
-                num_task_tokens=self.num_task_tokens,
-                use_depth_align=getattr(self, "use_depth_align", False),
-                use_future_depth=getattr(self, "use_future_depth", False),
-                use_future_video=getattr(self, "use_future_video", False),
-                use_future_video_cls=getattr(self, "use_future_video_cls", False),
-                use_future_video_patch=getattr(self, "use_future_video_patch", True),
-                future_video_share_future_depth_query=getattr(
-                    self, "future_video_share_future_depth_query", False
-                ),
-                use_gs_3d=True,
-                num_gs_tokens=self.gaussian_num_tokens,
-            )["gs_3d"]
+            gs_span = self._prefix_query_spans(outputs_embeds.shape[1])["gs_3d"]
             if (future_start, future_start + future_count) != gs_span:
                 raise RuntimeError(
                     f"Z_GD span mismatch: recorded=({future_start}, {future_start + future_count}) "
@@ -2288,12 +2390,10 @@ class FlowMatchingV2(FlowMatchingV1):
         full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
         if self.block_future_depth_to_action:
             # Query rows here are all suffix (state/action), so row start is 0.
-            full_att_2d_masks = block_suffix_to_fv_(
-                full_att_2d_masks,
-                suffix_row_start=0,
-                prefix_len=prefix_len,
-                num_task_tokens=self.num_task_tokens,
-            )
+            query_spans = self._prefix_query_spans(prefix_len)
+            if "future_depth" in query_spans:
+                fd_start, fd_end = query_spans["future_depth"]
+                full_att_2d_masks[:, 0:, fd_start:fd_end] = False
         full_att_2d_masks = self._block_suffix_to_future_video_if_enabled_(
             full_att_2d_masks,
             suffix_row_start=0,

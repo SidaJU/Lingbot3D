@@ -102,19 +102,20 @@ def prefix_query_segments(
     use_future_video_patch=True,
     future_video_share_future_depth_query=False,
     use_gs_3d=False,
+    gs_3d_last=False,
 ):
     """Return prefix segment order after the image block.
 
-    Task-specific query tokens are always placed after language tokens. Current
-    task queries precede future task queries; future-depth remains the last
-    query segment so the existing suffix-to-future-depth blocking can keep using
-    the tail span.
+    Task-specific query tokens are always placed after language tokens. For the
+    GaussianDream world model the single Z_GD segment (`gs_3d`) is the official
+    future-token block and therefore must be the last prefix segment with its
+    own attention boundary. Static 3D keeps the legacy in-query placement.
     """
     segments = ["language"]
     if use_depth_align:
         segments.append("current_depth")
     # [SIDA++] add by SidaZhu for the 3D prefix bookkeeping segment
-    if use_gs_3d:
+    if use_gs_3d and not gs_3d_last:
         segments.append("gs_3d")
     # [SIDA--]
     if not use_depth_align:
@@ -126,6 +127,8 @@ def prefix_query_segments(
             segments.append("future_video")
     if use_future_depth:
         segments.append("future_depth")
+    if use_gs_3d and gs_3d_last:
+        segments.append("gs_3d")
     return tuple(segments)
 
 
@@ -140,6 +143,7 @@ def prefix_query_token_spans(
     future_video_share_future_depth_query=False,
     use_gs_3d=False,
     num_gs_tokens=0,
+    gs_3d_last=False,
 ):
     """Return [start, end) spans for non-language task query segments."""
     counts = {
@@ -159,6 +163,7 @@ def prefix_query_token_spans(
         use_future_video_patch=use_future_video_patch,
         future_video_share_future_depth_query=future_video_share_future_depth_query,
         use_gs_3d=use_gs_3d,
+        gs_3d_last=gs_3d_last,
     )
     query_segments = [name for name in ordered if name != "language"]
     cursor = prefix_len - sum(counts[name] for name in query_segments)

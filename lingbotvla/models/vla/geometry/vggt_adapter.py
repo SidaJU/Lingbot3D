@@ -295,7 +295,7 @@ class VGGTFeatureEncoder(nn.Module):
         self._apply_trainability()
         return dict(self.load_check)
 
-    def forward(self, images: Tensor, return_depth: bool = False):
+    def forward(self, images: Tensor, return_depth: bool = False, temporal: bool = False):
         if images.ndim != 5 or images.shape[2] != 3:
             raise ValueError(f"VGGT expects [B,V,3,H,W] RGB images, got {tuple(images.shape)}")
         images = images.float()
@@ -305,8 +305,10 @@ class VGGTFeatureEncoder(nn.Module):
             images = images / 255.0
         images = images.clamp(0.0, 1.0)
         batch, views = images.shape[:2]
-        # Official GaussianDream static path: use only current agent/top view.
-        if views > 1:
+        # Static 3D path: use only current agent/top view. The world-model
+        # temporal path passes consecutive frames along axis 1, so it must keep
+        # every slot for the MTA taps.
+        if not temporal and views > 1:
             images = images[:, :1]
             views = 1
         images = F.interpolate(

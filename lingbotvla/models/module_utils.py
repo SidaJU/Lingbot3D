@@ -552,6 +552,7 @@ def load_model_weights(
             "gaussian_mta_to_future",
             "gaussian_future_query_tokens",
             "gaussian_future_spatial_pos",
+            "gaussian_future_spatial_sinusoidal",
             ".lora_A.",
             ".lora_B.",
             ".lora_down.",

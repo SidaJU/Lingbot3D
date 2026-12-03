@@ -260,35 +260,6 @@ def compute_edge_smooth_loss(rgb: torch.Tensor, depth_map: torch.Tensor) -> torc
     return grad_disp_x.mean() + grad_disp_y.mean()
 
 
-def da2_disparity_to_metric_depth(
-    disparity: torch.Tensor,
-    min_depth: float = 0.05,
-    max_depth: float = 8.0,
-    disparity_offset: float = 1.0,
-) -> torch.Tensor:
-    """Convert DA2 near-large output to a near-small metric-like target.
-
-    Official GaussianDream does not use this conversion: it stores raw DA2
-    depth and applies L1 directly against the decoder's ``8*sigmoid`` output.
-    The conversion here is an optional non-official compatibility mode for
-    users who require a camera-z-like near-small convention.
-
-    DA2 raw output is near-large/far-small. This helper applies an elementwise
-    inverse so that near pixels become smaller targets. A positive
-    ``disparity_offset`` keeps the inverse finite and spreads low-disparity
-    background values instead of hard-clamping every ``disp <= 1`` pixel to the
-    same ``max_depth`` plateau. The final clamp to ``[min_depth, max_depth]``
-    enforces the decoder output range.
-    """
-    if max_depth <= min_depth:
-        raise ValueError(f"max_depth must exceed min_depth, got {min_depth} and {max_depth}")
-    if disparity_offset <= 0.0:
-        raise ValueError(f"disparity_offset must be positive, got {disparity_offset}")
-    disp = torch.nan_to_num(disparity.float(), nan=0.0, posinf=max_depth, neginf=0.0)
-    metric = max_depth / (disp + float(disparity_offset))
-    return metric.clamp(min_depth, max_depth)
-
-
 def compute_gaussian_depth_loss(
     pred_depth: torch.Tensor,
     target_depth: torch.Tensor,

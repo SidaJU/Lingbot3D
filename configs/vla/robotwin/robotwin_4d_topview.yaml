@@ -216,9 +216,6 @@ train:
   gaussian_depth_max: 8.0
   # Official GaussianDream supervises the 8*sigmoid decoder depth directly
   # with the raw DA2 output, which is also near-large/far-small.
-  gaussian_depth_target_is_disparity: false
-  gaussian_depth_target_metric_max: 8.0
-  gaussian_depth_target_disparity_offset: 1.0
   gaussian_depth_scale_align: false
   # GaussianDream uses optional VGG LPIPS with weight 0.1. Enable only after
   # `pip install lpips` succeeds on the training machine.

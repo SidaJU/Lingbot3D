@@ -50,7 +50,6 @@ from lingbotvla.models.vla.geometry import (
     compute_edge_smooth_loss,
     compute_gaussian_depth_loss,
     compute_gaussian_regularization,
-    da2_disparity_to_metric_depth,
     compute_rgb_render_loss,
     build_motion_weight_map,
     VGGTFeatureEncoder,
@@ -1206,13 +1205,6 @@ class FlowMatchingV2(FlowMatchingV1):
         if selected is None:
             return None
         selected = selected.float().detach().to(reference.device)
-        if bool(getattr(self.config, "gaussian_depth_target_is_disparity", False)):
-            selected = da2_disparity_to_metric_depth(
-                selected,
-                min_depth=float(getattr(self.config, "gaussian_depth_min", 0.05)),
-                max_depth=float(getattr(self.config, "gaussian_depth_target_metric_max", 8.0)),
-                disparity_offset=float(getattr(self.config, "gaussian_depth_target_disparity_offset", 1.0)),
-            )
         if selected.shape[-2:] != reference.shape[-2:]:
             selected = F.interpolate(selected, size=reference.shape[-2:], mode="bilinear", align_corners=False)
         return selected
@@ -1495,15 +1487,6 @@ class FlowMatchingV2(FlowMatchingV1):
                         f"got {tuple(gaussian_depth_targets.shape)}"
                     )
                 debug_depth_target = target_depth.float().to(hidden_states.device)
-                if bool(getattr(self.config, "gaussian_depth_target_is_disparity", True)):
-                    debug_depth_target = da2_disparity_to_metric_depth(
-                        debug_depth_target,
-                        min_depth=0.05,
-                        max_depth=float(getattr(self.config, "gaussian_depth_target_metric_max", 8.0)),
-                        disparity_offset=float(
-                            getattr(self.config, "gaussian_depth_target_disparity_offset", 1.0)
-                        ),
-                    )
         else:
             debug_depth_target = getattr(self, "_gaussian_vggt_depth", None)
             if debug_depth_target is not None and debug_depth_target.ndim == 5:
@@ -1864,13 +1847,6 @@ class FlowMatchingV2(FlowMatchingV1):
                             if target_depth.ndim == 4 and target_depth.shape[1] != 1:
                                 target_depth = target_depth[:, :1]
                             target_depth = target_depth.float().to(static_params.depth_map)
-                            if bool(getattr(self.config, "gaussian_depth_target_is_disparity", True)):
-                                target_depth = da2_disparity_to_metric_depth(
-                                    target_depth,
-                                    min_depth=float(getattr(self.config, "gaussian_depth_min", 0.05)),
-                                    max_depth=float(getattr(self.config, "gaussian_depth_target_metric_max", 8.0)),
-                                    disparity_offset=float(getattr(self.config, "gaussian_depth_target_disparity_offset", 1.0)),
-                                )
                             target_depth = F.interpolate(target_depth, size=static_params.depth_map.shape[-2:], mode="bilinear", align_corners=False)
                             future_template_depth = compute_gaussian_depth_loss(
                                 static_params.depth_map,

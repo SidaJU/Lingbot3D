@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import time
@@ -201,6 +202,11 @@ class MyTrainingArguments(TrainingArguments):
     # These fields are forwarded into LingbotVLAV2Config; keeping them in the
     # training parser makes the YAML switches explicit and argparse-safe.
     enable_gaussian_3d: bool = field(default=False, metadata={"help": "Enable Gaussian 3D supervision."})
+    contact_geometry_event_weight: float = 0.0
+    contact_geometry_distance_weight: float = 0.0
+    contact_geometry_sdf_weight: float = 0.0
+    contact_geometry_normal_weight: float = 0.0
+    contact_geometry_positive_weight: float = 1.0
     gaussian_num_tokens: int = field(default=256, metadata={"help": "Number of Gaussian prefix tokens."})
     gaussian_output_grid_size: int = field(default=256, metadata={"help": "Static Gaussian output grid side."})
     gaussian_adapter_dim: int = field(default=512, metadata={"help": "Gaussian adapter width."})
@@ -380,6 +386,7 @@ class MyTrainingArguments(TrainingArguments):
 
 @dataclass
 class MyDataArguments(DataArguments):
+    contact_geometry_root: Optional[str] = None
     source_name: str = field(
         default=None,
         metadata={"help": "Source name of dataset."},
@@ -426,6 +433,27 @@ class Arguments:
 
 def main():
     args = parse_args(Arguments)
+    contact_weights = (
+        args.train.contact_geometry_event_weight, args.train.contact_geometry_distance_weight,
+        args.train.contact_geometry_sdf_weight, args.train.contact_geometry_normal_weight,
+    )
+    if not all(math.isfinite(weight) and weight >= 0 for weight in contact_weights):
+        raise ValueError("Contact geometry weights must be finite and nonnegative")
+    positive_weight = args.train.contact_geometry_positive_weight
+    if not math.isfinite(positive_weight) or positive_weight <= 0:
+        raise ValueError("The contact event positive weight must be finite and positive")
+    use_contact_normals = args.train.contact_geometry_normal_weight > 0
+    if any(contact_weights[:3]):
+        from pathlib import Path
+
+        root = args.data.contact_geometry_root
+        if not root or not any(Path(root).glob("*/episode_*.contact.npz")):
+            raise ValueError("Set data.contact_geometry_root to a directory of LeRobot contact sidecars")
+    if use_contact_normals:
+        align = args.train.align_params or {}
+        views = args.train.gaussian_render_views or [args.train.gaussian_render_view]
+        if not align.get("enable_depth_align", "depth" in align) or views[0] != "camera_top":
+            raise ValueError("Gaussian normals require the baseline MoGe teacher and camera_top as primary view")
     logger.info(f"Process rank: {args.train.global_rank}, world size: {args.train.world_size}")
     logger.info_rank0(json.dumps(asdict(args), indent=2))
     torch.cuda.set_device(f"cuda:{args.train.local_rank}")
@@ -659,7 +687,7 @@ def main():
         gaussian_param_ids = {
             id(p)
             for name, p in model.named_parameters()
-            if "gaussian_decoder" in name or "gaussian_3d_adapter" in name
+            if any(branch in name for branch in ("gaussian_decoder", "gaussian_3d_adapter", "contact_geometry_heads"))
         }
         n_gaussian_groups = split_gaussian_optimizer_groups(optimizer, gaussian_param_ids)
         logger.info_rank0(f"Split {n_gaussian_groups} Gaussian optimizer groups for staged training")
@@ -933,6 +961,7 @@ def main():
             # aggregate loss. The weighted value is the term added to the
             # objective; the raw value is the renderer loss before weighting.
             total_gaussian_render_loss = 0.0
+            contact_metrics = defaultdict(float)
             total_gaussian_render_loss_raw = 0.0
             depth_targets, depth_preds = None, None
             future_depth_targets, future_depth_preds = None, None
@@ -949,6 +978,7 @@ def main():
                 future_video_current_preds = None
                 future_video_cls_targets = None
                 future_video_current_dino = None
+                contact_normal_target = None
                 # [SIDA++] add by SidaZhu for Gaussian RGB reconstruction target
                 render_target_images = None
                 # [SIDA--]
@@ -970,7 +1000,13 @@ def main():
                         depth_start_time = time.time()
                         future_pil_images = micro_batch.pop('future_pil_images', None) if (use_future_depth or use_future_video) else None
                         with torch.autocast("cuda", dtype=torch.bfloat16):
-                            depth_targets, cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), pil_images)
+                            current = get_depth_target(
+                                depth_model_type, (moge_model, morgbd_model), pil_images,
+                                return_normals=use_contact_normals,
+                            )
+                            depth_targets, cls_token = current[:2]
+                            if use_contact_normals:
+                                contact_normal_target = current[2]
                             if use_future_depth:
                                 future_depth_targets, future_cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), future_pil_images)
                         if use_future_video:
@@ -1004,6 +1040,7 @@ def main():
                         future_video_current_patch=future_video_current_dino,
                         render_target_images=render_target_images,
                         gaussian_depth_targets=gaussian_depth_targets,
+                        contact_normal_target=contact_normal_target,
                     )
                     if len(model_outputs) == 6:
                         loss, vla_loss, depth_loss, seq_wise_loss, loss_log, depth_preds = model_outputs
@@ -1059,6 +1096,9 @@ def main():
                     total_gaussian_render_loss_raw += gaussian_render_loss_raw.detach().item() / len(micro_batches)
                 else:
                     total_gaussian_render_loss_raw += float(gaussian_render_loss_raw) / len(micro_batches)
+                for key, value in loss_log.items():
+                    if key.startswith("contact_geometry/"):
+                        contact_metrics[key] += value.detach().float().item() / len(micro_batches)
                 del micro_batch
             # --- TEMP gate-gradient probe (GATE_GRAD_PROBE=1): dump router gate grad
             # magnitude vs routed-expert grad, plus per-expert symmetry, pre-clip. ---
@@ -1155,7 +1195,14 @@ def main():
             )
 
 
+            if contact_metrics:
+                metric_keys = sorted(contact_metrics)
+                metric_values = all_reduce([contact_metrics[key] for key in metric_keys], group=get_parallel_state().fsdp_group)
+                contact_metrics = dict(zip(metric_keys, metric_values))
+
             if args.train.global_rank == 0:
+                for key, value in contact_metrics.items():
+                    writer.add_scalar(f"training/{key}", value, global_step)
                 writer.add_scalar("training/loss", total_loss, global_step)
                 writer.add_scalar("training/vla_loss", total_vla_loss, global_step)
                 writer.add_scalar("training/depth_loss", total_depth_loss, global_step)

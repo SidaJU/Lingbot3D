@@ -221,9 +221,11 @@ def _reset_gaussian_decoder(model: "nn.Module", pending_names: Sequence[str]) ->
         reset = getattr(module, "reset_parameters", None)
         if not callable(reset):
             raise TypeError(f"{module_name} must implement reset_parameters()")
-        reset()
         prefix = f"{module_name}." if module_name else "gaussian_decoder."
-        tensors = sum(name.startswith(prefix) for name in pending_names)
+        tensors = sum(name.startswith(prefix) and ".normal_head." not in name for name in pending_names)
+        if not tensors:
+            continue
+        reset()
         logger.info_rank0(
             "%s Gaussian decoder %s: official construction-time init re-applied (%d tensors)",
             WEIGHT_CHECK_TAG, module_name, tensors,
@@ -266,7 +268,9 @@ _OFFICIAL_WEIGHTS_LABEL = "LingBot official checkpoint"
 _PRETRAINED_EXTERNAL_MARKERS = (("gaussian_vggt.", "VGGT (pretrained, frozen)"),)
 _NEW_PARAM_MARKERS = (
     ("gaussian_3d_adapter.", "Gaussian 3D adapter (new)"),
+    ("gaussian_decoder.normal_head.", "Gaussian normal head"),
     ("gaussian_decoder.", "Gaussian decoder (new)"),
+    ("contact_geometry_heads.", "Contact geometry heads"),
     (".lora_A.", "LoRA adapters (new)"),
     (".lora_B.", "LoRA adapters (new)"),
     (".lora_down.", "GaussianDream VGGT LoRA (new)"),
@@ -515,7 +519,8 @@ def load_model_weights(
                     # extras; keep strict validation for every other key.
                     if any(
                         marker in name
-                        for marker in ("depth_align", "current_video_align", "future_video_align", "shared_task_proj")
+                        for marker in ("depth_align", "current_video_align", "future_video_align", "shared_task_proj",
+                                       "contact_geometry_heads.", "gaussian_decoder.normal_head.")
                     ):
                         logger.info_rank0(f"Ignoring disabled alignment head checkpoint key: {name}")
                         continue
@@ -547,6 +552,7 @@ def load_model_weights(
             "gaussian_3d_adapter.",
             "gaussian_decoder.",
             "gaussian_renderer.",
+            "contact_geometry_heads.",
             ".lora_A.",
             ".lora_B.",
             ".lora_down.",
@@ -585,13 +591,14 @@ def load_model_weights(
         gaussian_missing_markers = (
             "gaussian_3d_adapter.",
             "gaussian_decoder.",
+            "contact_geometry_heads.",
         )
         for name in parameter_names:
             # Newly added Gaussian modules are absent from the official
             # checkpoint. They must be re-initialized with normal random
             # weights; leaving them after to_empty() keeps them at zero and
             # freezes the renderer at constant output.
-            if "gaussian_decoder." in name:
+            if "gaussian_decoder." in name and ".normal_head." not in name:
                 # Initialized above through the decoder's reset_parameters().
                 continue
             if any(marker in name for marker in gaussian_missing_markers):

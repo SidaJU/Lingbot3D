@@ -99,3 +99,24 @@ L_contact = M_contact * (
 ## 空白性结论（2026-12-02 核验）
 
 **不是空白。** 接触场、SDF+接触概率已有较多工作，但“作为 Gaussian prefix 的辅助监督，且专门面向 VLA 操作决策、推理时移除”的组合尚未发现完全相同工作。创新点应写 **contact-aware Gaussian prefix supervision**，而不是泛泛的 contact field。
+
+## 专用分支实现
+
+[回放、LeRobot 对齐和训练入口](../../experiment/robotwin/contact_geometry/README.md)
+
+### 已实现的逐帧距离与 SDF 监督
+
+CPU 回放在每个原始图像帧记录四个指尖的实际世界位姿，并导出每个指尖的 PhysX 碰撞网格、局部位姿和尺度。每只手从首次有效接触的物理步中选冲量最大的接触点，把它变换到对应锅部件的局部坐标，再随该部件位姿搬运到每个图像帧。距离和 SDF 均以米为单位。查询使用经过封闭性检查的指尖碰撞网格。[Open3D 距离查询](https://www.open3d.org/docs/0.18.0/tutorial/geometry/distance_queries.html)
+
+| Sidecar 字段 | 用法 |
+| --- | --- |
+| `distance_to_contact_m[T,2]` | 该帧接触目标点到对应夹爪两个指尖碰撞表面的最近距离。 |
+| `contact_finger_sdf_m[T,2]` | 该点相对首次接触的实际手指的有符号距离，外正内负。 |
+| `finger_sdf_at_contact_m[T,2,2]` | 分别保留两只手、每手两根手指的 SDF，可按 `finger_links` 取索引。 |
+| `sdf_query_points_finger_m`、`sdf_query_values_m`、`sdf_query_finger_link` | 指尖局部坐标下的网格内、表面与网格外查询点。每回合保存一份，使用 `finger_to_world` 转到指定帧世界坐标。 |
+| `geometry_valid[T,2]`、`pre_contact_geometry_valid[T,2]` | 前者标记有对应接触目标的帧，后者仅保留首次有效接触前的帧。接近阶段的几何回归使用后者。 |
+| `contact_event[T,2]`、`event_valid[T,2]` | 延用 0.2 秒首次接触事件的二元标签和掩码，可用 masked BCE 训练概率。 |
+
+查询场的几何对象是机器人指尖的碰撞网格，逐帧查询点是随锅部件运动的实际接触位置。将距离和 SDF 接到逐 Gaussian 的空间头时，还需按当前相机标定做像素关联和可见性检查。优先在相同训练集拆分上对比基线、接触事件监督、接触事件加距离监督，再单独评估有符号版本对任务成功率的贡献。
+
+**先导验收（2026-12-04）**。已对 clean episode 0–4 生成共 560 帧的原始 HDF5 帧级 sidecar。五个回放均成功，关节状态与原始记录完全一致，新增几何数据后原有接触事件标签逐帧一致。每回合包含 600 个指尖局部 SDF 查询点。服务端目录为 `/home/fansonglin/data_space/xieliang/SidaZhu/outputs/lift_pot_clean_contact_geometry_ep0_4_UKyAVC0z`，`manifest.json` 包含逐回合核验结果。正式 LeRobot 训练集对齐和模型训练结果仍待验证。

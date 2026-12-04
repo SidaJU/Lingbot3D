@@ -269,6 +269,14 @@ class VLADataset(Dataset):
             self.feature_transform.feature_to_keep.add("gaussian_depth_targets")
         # [SIDA--]
 
+        self.contact_geometry_index = None
+        contact_root = getattr(dataset_config, "contact_geometry_root", None)
+        if contact_root:
+            from ...models.vla.geometry.contact_metadata import ContactGeometryIndex
+
+            self.contact_geometry_index = ContactGeometryIndex(contact_root, repo_id, expected_episode_lengths)
+            self.feature_transform.feature_to_keep.add("contact_geometry_targets")
+
         self.return_item = return_item
         self.transform = transform
 
@@ -324,6 +332,11 @@ class VLADataset(Dataset):
 
     def getitem(self, idx):
         raw_item = self.check_lerobot_item(self.dataset[idx])
+        if self.contact_geometry_index is not None:
+            episode_index = int(torch.as_tensor(raw_item["episode_index"]).reshape(-1)[0].item())
+            frame_index = int(torch.as_tensor(raw_item["frame_index"]).reshape(-1)[0].item())
+            labels = self.contact_geometry_index.for_frame(episode_index, frame_index)
+            raw_item["contact_geometry_targets"] = torch.from_numpy(labels)
         # [SIDA++] add by SidaZhu for optional per-frame camera metadata
         if self.camera_metadata_index is not None:
             episode_index = int(torch.as_tensor(raw_item["episode_index"]).reshape(-1)[0].item())

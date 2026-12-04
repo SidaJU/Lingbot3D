@@ -145,6 +145,11 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_lora_rank: int = 8,
         gaussian_lora_alpha: int = 16,
         gaussian_vlm_lora_targets: Optional[list] = None,
+        contact_geometry_event_weight: float = 0.0,
+        contact_geometry_distance_weight: float = 0.0,
+        contact_geometry_sdf_weight: float = 0.0,
+        contact_geometry_normal_weight: float = 0.0,
+        contact_geometry_positive_weight: float = 1.0,
         # [SIDA--]
 
         **kwargs
@@ -207,6 +212,11 @@ class LingbotVLAConfig(PretrainedConfig):
         self.gaussian_camera_config = gaussian_camera_config
         self.gaussian_render_view = gaussian_render_view
         self.gaussian_enable_lora = gaussian_enable_lora
+        self.contact_geometry_event_weight = contact_geometry_event_weight
+        self.contact_geometry_distance_weight = contact_geometry_distance_weight
+        self.contact_geometry_sdf_weight = contact_geometry_sdf_weight
+        self.contact_geometry_normal_weight = contact_geometry_normal_weight
+        self.contact_geometry_positive_weight = contact_geometry_positive_weight
         self.gaussian_lora_rank = gaussian_lora_rank
         self.gaussian_lora_alpha = gaussian_lora_alpha
         self.gaussian_vlm_lora_targets = list(

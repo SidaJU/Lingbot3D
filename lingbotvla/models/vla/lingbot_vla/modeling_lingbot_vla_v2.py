@@ -41,6 +41,7 @@ from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
     Qwen2FusedExperts,
     FixQwen2RMSNorm,
 )
+from lingbotvla.models.vla.geometry.contact_geometry import ContactGeometryHeads, gaussian_normal_loss
 from lingbotvla.models.vla.geometry import (
     DifferentiableGaussianRenderer,
     Gaussian3DPrefixAdapter,
@@ -551,6 +552,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 token_dim=int(getattr(self.config, "gaussian_decoder_token_dim", 2048)),
                 use_image_fusion=bool(getattr(self.config, "gaussian_use_image_fusion", True)),
                 image_fusion_alpha=float(getattr(self.config, "gaussian_image_fusion_alpha", 1.0)),
+                predict_normals=getattr(self.config, "contact_geometry_normal_weight", 0.0) > 0,
                 stop_grad_geometry_for_appearance=bool(
                     getattr(self.config, "gaussian_stop_grad_geometry_for_appearance", True)
                 ),
@@ -571,6 +573,22 @@ class FlowMatchingV2(FlowMatchingV1):
             self.gaussian_renderer = None
             self._gaussian_lpips_holder = []
         # [SIDA--]
+
+        contact_weights = {
+            "event_weight": getattr(self.config, "contact_geometry_event_weight", 0.0),
+            "distance_weight": getattr(self.config, "contact_geometry_distance_weight", 0.0),
+            "sdf_weight": getattr(self.config, "contact_geometry_sdf_weight", 0.0),
+        }
+        use_contact_heads = any(weight > 0 for weight in contact_weights.values())
+        use_normals = getattr(self.config, "contact_geometry_normal_weight", 0.0) > 0
+        if (use_contact_heads or use_normals) and not self.enable_gaussian_3d:
+            raise ValueError("Contact geometry supervision requires the Gaussian 3D prefix")
+        self.contact_geometry_heads = (
+            ContactGeometryHeads(
+                vlm_hidden_size, **contact_weights,
+                positive_weight=getattr(self.config, "contact_geometry_positive_weight", 1.0),
+            ) if use_contact_heads else None
+        )
 
         self.config.align_params = getattr(self.config, "align_params", None) or {}
         self.align_type = self.config.align_params.get("mode", None)
@@ -1009,11 +1027,15 @@ class FlowMatchingV2(FlowMatchingV1):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        contact_normal_target=None,
+        contact_normal_valid=None,
     ):
         weight = float(getattr(self.config, "gaussian_render_loss_weight", 0.0))
         depth_weight = float(getattr(self.config, "gaussian_depth_loss_weight", 0.0))
-        if not self.enable_gaussian_3d or (weight <= 0.0 and depth_weight <= 0.0):
-            return hidden_states.new_zeros(()), {}
+        zero = hidden_states.new_zeros(())
+        render_enabled = weight > 0.0 or depth_weight > 0.0
+        if not self.enable_gaussian_3d or (not render_enabled and contact_normal_target is None):
+            return zero, {}, zero
         if camera_intrinsics is None or camera_extrinsics is None or render_target_images is None:
             raise ValueError(
                 "Gaussian RGB loss requires camera_intrinsics, camera_extrinsics, and render_target_images"
@@ -1079,7 +1101,20 @@ class FlowMatchingV2(FlowMatchingV1):
             target_hw=target_hw,
             view_index=primary_index,
             images=primary_target,
+            return_normals=contact_normal_target is not None,
         )
+        normal_term = zero
+        normal_metrics = {}
+        if contact_normal_target is not None:
+            if primary_name != "camera_top" or primary_index != 0:
+                raise ValueError("MoGe normal supervision requires camera_top as the primary view")
+            normal_loss = gaussian_normal_loss(
+                gaussian_params.normals, contact_normal_target, contact_normal_valid,
+            )
+            normal_term = self.config.contact_geometry_normal_weight * normal_loss
+            normal_metrics["contact_geometry/normal_loss"] = normal_loss.detach()
+        if not render_enabled:
+            return zero, normal_metrics, normal_term
 
         lpips_fn = self._gaussian_lpips_holder[0] if self._gaussian_lpips_holder else None
         lpips_weight = float(getattr(self.config, "gaussian_lpips_weight", 0.0))
@@ -1242,6 +1277,8 @@ class FlowMatchingV2(FlowMatchingV1):
                 current_step, debug_index, [name for name, _ in view_specs], _stats(tokens),
             )
             for name, value in vars(gaussian_params).items():
+                if value is None:
+                    continue
                 logger.warning("[SIDA-GAUSSIAN-DEBUG] gaussian.%s: %s", name, _stats(value))
             for view_name, rendered, target, view_loss in debug_entries:
                 logger.warning(
@@ -1345,7 +1382,8 @@ class FlowMatchingV2(FlowMatchingV1):
         # Official current-frame path scales the complete reconstruction term:
         #   current_frame_weight * (render_weight * render + depth_weight * depth).
         current_frame_weight = float(getattr(self.config, "gaussian_depth_current_frame_weight", 0.5))
-        return current_frame_weight * (weight * render_loss + depth_term), metrics
+        metrics.update(normal_metrics)
+        return current_frame_weight * (weight * render_loss + depth_term), metrics, normal_term
     # [SIDA--]
 
     def forward(
@@ -1369,6 +1407,8 @@ class FlowMatchingV2(FlowMatchingV1):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        contact_geometry_targets=None,
+        contact_normal_target=None,
     ) -> Tensor:
         dtype = state.dtype
         device = state.device
@@ -1431,14 +1471,29 @@ class FlowMatchingV2(FlowMatchingV1):
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
         )
-        loss_gaussian, gaussian_render_metrics = self._gaussian_rgb_render_loss(
+        if self.training and getattr(self.config, "contact_geometry_normal_weight", 0.0) > 0:
+            if contact_normal_target is None:
+                raise ValueError("The Gaussian normal head requires MoGe camera_top targets during training")
+        else:
+            contact_normal_target = None
+        loss_gaussian, gaussian_render_metrics, loss_contact_geometry = self._gaussian_rgb_render_loss(
             outputs_embeds,
             camera_intrinsics=camera_intrinsics,
             camera_extrinsics=camera_extrinsics,
             render_target_images=render_target_images,
             gaussian_depth_targets=gaussian_depth_targets,
+            contact_normal_target=contact_normal_target,
+            contact_normal_valid=img_masks[:, 0] if contact_normal_target is not None else None,
         )
         align_metrics = dict(gaussian_render_metrics)
+        if self.training and self.contact_geometry_heads is not None:
+            contact_loss, contact_metrics = self.contact_geometry_heads(
+                self._gaussian_3d_task_tokens(outputs_embeds), contact_geometry_targets,
+            )
+            loss_contact_geometry = loss_contact_geometry + contact_loss
+            align_metrics.update(contact_metrics)
+        if self.training and (self.contact_geometry_heads is not None or contact_normal_target is not None):
+            align_metrics["contact_geometry/weighted_loss"] = loss_contact_geometry.detach()
         if self.use_depth_align:
             loss_depth, loss_future_depth, depth_preds, future_depth_preds = self.depth_emb_forward(outputs_embeds, depth_targets, img_masks,future_depth_targets,)
             loss_depth = loss_depth * self.config.align_params["depth_loss_weight"]
@@ -1526,7 +1581,7 @@ class FlowMatchingV2(FlowMatchingV1):
             moe_metrics.update(align_metrics)
         if not getattr(self, "_gaussian_action_loss_enabled", True):
             losses = losses * 0.0
-        return losses, loss_depth, loss_future_depth, loss_future_video, loss_gaussian, depth_preds, seq_wise_loss, router_z_loss, moe_metrics, future_depth_preds, future_video_preds, current_video_preds
+        return losses, loss_depth, loss_future_depth, loss_future_video, loss_gaussian, loss_contact_geometry, depth_preds, seq_wise_loss, router_z_loss, moe_metrics, future_depth_preds, future_video_preds, current_video_preds
 
     def sample_actions(
         self,
@@ -1876,6 +1931,8 @@ class LingbotVlaV2Policy(PreTrainedModel):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        contact_geometry_targets=None,
+        contact_normal_target=None,
         **kwargs
     ) -> tuple[Tensor, dict[str, Tensor]]:
         loss_dict = {}
@@ -1888,6 +1945,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
             loss_future_depth,
             loss_future_video,
             loss_gaussian,
+            loss_contact_geometry,
             depth_preds,
             seq_wise_loss,
             router_z_loss,
@@ -1915,6 +1973,8 @@ class LingbotVlaV2Policy(PreTrainedModel):
             camera_extrinsics=camera_extrinsics,
             render_target_images=render_target_images,
             gaussian_depth_targets=gaussian_depth_targets,
+            contact_geometry_targets=contact_geometry_targets,
+            contact_normal_target=contact_normal_target,
         )
 
         if joint_mask is not None:
@@ -1938,6 +1998,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
             + loss_future_depth
             + loss_future_video
             + loss_gaussian
+            + loss_contact_geometry
             + seq_wise_loss
             + router_z_loss
         )

@@ -423,7 +423,7 @@ def get_video_target(video_teacher, pil_images, future_pil_images, config, effec
         "current_patch": current_patch.detach().to(dtype=torch.bfloat16),
     }
 
-def get_depth_target(model_type, depth_model, pil_images):
+def get_depth_target(model_type, depth_model, pil_images, *, return_normals=False):
     if model_type != 'MoRGBD':
         raise ValueError(f"Only Lingbot-Depth depth targets are supported, got {model_type!r}.")
     pil_images = pil_images[:, :1, :, :, :]
@@ -444,7 +444,16 @@ def get_depth_target(model_type, depth_model, pil_images):
     depth_target = depth_target.permute(0, 2, 3, 1)
     depth_target = depth_target.view(depth_target.shape[0], -1, depth_target.shape[-1])
 
-    return depth_target.to(dtype=torch.bfloat16), cls_token
+    depth_target = depth_target.to(dtype=torch.bfloat16)
+    if return_normals:
+        normal = output_moge.get("normal")
+        if normal is None:
+            raise ValueError("Normal supervision requires a MoGe checkpoint with a normal head")
+        valid = output_moge.get("mask")
+        if valid is not None:
+            normal = torch.where(valid[..., None], normal, 0.0)
+        return depth_target, cls_token, normal.detach()
+    return depth_target, cls_token
 
 def log_depth(vis_head, depth_pred_feats, depth_target_feats=None, steps=0, config=None, cls_token=None, is_future=False):
     model_type = config['depth']['model_type']

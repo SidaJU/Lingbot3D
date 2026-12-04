@@ -33,6 +33,7 @@ class GaussianParameters:
     opacities: Tensor
     sh: Tensor
     depth_map: Tensor | None = None
+    normals: Tensor | None = None
 
 
 def _reset_child_parameters(module: nn.Module) -> None:
@@ -279,6 +280,7 @@ class GaussianParameterDecoder(nn.Module):
         use_image_fusion: bool = True,
         image_fusion_alpha: float = 1.0,
         stop_grad_geometry_for_appearance: bool = True,
+        predict_normals: bool = False,
     ) -> None:
         super().__init__()
         self.input_num_tokens = int(input_num_tokens)
@@ -304,6 +306,8 @@ class GaussianParameterDecoder(nn.Module):
             stop_grad_geometry_for_appearance=bool(stop_grad_geometry_for_appearance),
         )
 
+        self.normal_head = nn.Conv2d(128, 3, 1) if predict_normals else None
+
     def reset_parameters(self) -> None:
         """Restore construction-time init (LingBot input projection + official decoder)."""
         _reset_child_parameters(self)
@@ -319,6 +323,7 @@ class GaussianParameterDecoder(nn.Module):
         target_hw: tuple[int, int] | None = None,
         view_index: int = 0,
         images: Tensor | None = None,
+        return_normals: bool = False,
     ) -> GaussianParameters:
         if tokens.ndim != 3 or tokens.shape[1] != self.input_num_tokens:
             raise ValueError(
@@ -407,6 +412,12 @@ class GaussianParameterDecoder(nn.Module):
             means = torch.zeros((batch, self.num_gaussians, 3), device=tokens.device, dtype=decoder_dtype)
 
         scales = scale_maps.reshape(batch, self.num_gaussians, 3).clamp(min=1e-7, max=10.0)
+        normals = None
+        if return_normals:
+            if self.normal_head is None:
+                raise RuntimeError("Gaussian normal head is disabled")
+            normals = F.normalize(self.normal_head(shared_features).float(), dim=1, eps=1e-6)
+
         return GaussianParameters(
             means=means,
             scales=scales,
@@ -415,5 +426,6 @@ class GaussianParameterDecoder(nn.Module):
             opacities=opacity_maps.reshape(batch, self.num_gaussians, 1),
             sh=sh,
             depth_map=depth_map.unsqueeze(1),
+            normals=normals,
         )
 # [SIDA--]

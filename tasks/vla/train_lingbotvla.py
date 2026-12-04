@@ -256,6 +256,14 @@ class MyTrainingArguments(TrainingArguments):
         default_factory=lambda: ["q_proj", "k_proj", "v_proj", "o_proj"],
         metadata={"help": "VLM Linear names receiving LoRA."},
     )
+    gaussian_dual_lora: bool = field(default=False, metadata={"help": "Enable OrthoGeo-VLA Orthogonal Dual-Subspace LoRA."})
+    gaussian_act_lora_rank: int = field(default=8, metadata={"help": "Action-subspace LoRA rank for Dual-LoRA."})
+    gaussian_act_lora_alpha: int = field(default=16, metadata={"help": "Action-subspace LoRA alpha for Dual-LoRA."})
+    gaussian_ortho_loss_weight: float = field(default=0.05, metadata={"help": "Stage2 orthogonal subspace loss weight."})
+    gaussian_fusion_alpha_anneal: bool = field(default=False, metadata={"help": "Anneal appearance image fusion alpha to avoid 3D prefix shortcuts."})
+    gaussian_fusion_min_alpha: float = field(default=0.0, metadata={"help": "Minimum image fusion alpha after annealing."})
+    gaussian_fusion_max_drop_prob: float = field(default=0.5, metadata={"help": "Max stochastic image fusion dropout probability."})
+    gaussian_stage2_2d_token_dropout: float = field(default=0.0, metadata={"help": "Stage2 2D patch token dropout probability."})
     gaussian_enable_staged_training: bool = field(default=False, metadata={"help": "Use official two-stage GaussianDream training schedule."})
     gaussian_stage1_steps: int = field(default=9000, metadata={"help": "Stage1 length; action expert is frozen before this step."})
     gaussian_stage1_render_weight: float = field(default=0.2, metadata={"help": "Stage1 render loss weight."})

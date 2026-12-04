@@ -204,6 +204,9 @@ class AppearanceHead(nn.Module):
     def set_image_fusion_enabled(self, enabled: bool) -> None:
         self.use_image_fusion = bool(enabled)
 
+    def set_image_fusion_alpha(self, alpha: float) -> None:
+        self.image_fusion_alpha = float(max(0.0, alpha))
+
     def forward(self, shared_features: Tensor, images: Tensor | None = None) -> Tensor:
         geom_context = shared_features.detach() if self.stop_grad_geometry else shared_features
         appearance_features = geom_context
@@ -249,6 +252,9 @@ class StaticGaussianHead(nn.Module):
     def set_image_fusion_enabled(self, enabled: bool) -> None:
         self.use_image_fusion = bool(enabled)
         self.appearance_head.set_image_fusion_enabled(enabled)
+
+    def set_image_fusion_alpha(self, alpha: float) -> None:
+        self.appearance_head.set_image_fusion_alpha(alpha)
 
     def forward(self, shared_features: Tensor, images: Tensor | None = None) -> dict[str, Tensor]:
         geometry_output = self.geometry_head(shared_features)
@@ -311,6 +317,9 @@ class GaussianParameterDecoder(nn.Module):
     def set_image_fusion_enabled(self, enabled: bool) -> None:
         self.static_head.set_image_fusion_enabled(enabled)
 
+    def set_image_fusion_alpha(self, alpha: float) -> None:
+        self.static_head.set_image_fusion_alpha(alpha)
+
     def forward(
         self,
         tokens: Tensor,
@@ -319,6 +328,7 @@ class GaussianParameterDecoder(nn.Module):
         target_hw: tuple[int, int] | None = None,
         view_index: int = 0,
         images: Tensor | None = None,
+        fusion_drop_prob: float = 0.0,
     ) -> GaussianParameters:
         if tokens.ndim != 3 or tokens.shape[1] != self.input_num_tokens:
             raise ValueError(
@@ -338,7 +348,12 @@ class GaussianParameterDecoder(nn.Module):
 
         # Empty cache in case a future branch is later re-enabled.
         fusion_images = None
-        if images is not None:
+        drop_fusion = (
+            self.training
+            and float(fusion_drop_prob) > 0.0
+            and bool(torch.rand((), device=token_grid.device).item() < float(fusion_drop_prob))
+        )
+        if images is not None and not drop_fusion:
             fusion_images = images.to(device=token_grid.device, dtype=decoder_dtype)
             if fusion_images.ndim == 5:
                 view = int(view_index)

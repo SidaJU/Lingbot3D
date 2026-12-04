@@ -206,6 +206,15 @@ train:
   gaussian_lora_rank: 8
   gaussian_lora_alpha: 16
   gaussian_vlm_lora_targets: [q_proj, k_proj, v_proj, o_proj]
+  # OrthoGeo-VLA: Orthogonal Dual-Subspace LoRA & Shortcut-Free 3D Bottleneck
+  gaussian_dual_lora: true
+  gaussian_act_lora_rank: 8
+  gaussian_act_lora_alpha: 16
+  gaussian_ortho_loss_weight: 0.05
+  gaussian_fusion_alpha_anneal: true
+  gaussian_fusion_min_alpha: 0.0
+  gaussian_fusion_max_drop_prob: 0.5
+  gaussian_stage2_2d_token_dropout: 0.15
   # Official GaussianDream two-stage schedule.
   gaussian_enable_staged_training: true
   gaussian_stage1_steps: 9000

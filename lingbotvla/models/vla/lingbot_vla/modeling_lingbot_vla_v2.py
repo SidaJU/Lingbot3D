@@ -479,20 +479,35 @@ class FlowMatchingV2(FlowMatchingV1):
             if hasattr(config, name):
                 setattr(qwenvl_with_export_config, name, getattr(config, name))
         self.qwenvl_with_expert = QwenvlWithExpertV2Model(qwenvl_with_export_config, eval)
-        # [SIDA++] add by SidaZhu for VLM-only LoRA injection
+        # [SIDA++] add by SidaZhu for VLM-only LoRA / OrthoGeo-VLA Dual-LoRA injection
+        self._gaussian_dual_lora = bool(getattr(self.config, "gaussian_dual_lora", False))
         if bool(getattr(self.config, "gaussian_enable_lora", False)):
-            from lingbotvla.models.vla.geometry.lora_setup import inject_vlm_lora
-
             staged_training = bool(getattr(self.config, "gaussian_enable_staged_training", False))
-            inject_vlm_lora(
-                self.qwenvl_with_expert,
-                rank=int(getattr(self.config, "gaussian_lora_rank", 8)),
-                alpha=int(getattr(self.config, "gaussian_lora_alpha", 16)),
-                target_modules=tuple(
-                    getattr(self.config, "gaussian_vlm_lora_targets", ("q_proj", "k_proj", "v_proj", "o_proj"))
-                ),
-                freeze_action_expert=not staged_training,
+            targets = tuple(
+                getattr(self.config, "gaussian_vlm_lora_targets", ("q_proj", "k_proj", "v_proj", "o_proj"))
             )
+            if self._gaussian_dual_lora:
+                from lingbotvla.models.vla.geometry.lora_setup import inject_vlm_dual_lora
+
+                inject_vlm_dual_lora(
+                    self.qwenvl_with_expert,
+                    rank=int(getattr(self.config, "gaussian_lora_rank", 8)),
+                    alpha=int(getattr(self.config, "gaussian_lora_alpha", 16)),
+                    act_rank=int(getattr(self.config, "gaussian_act_lora_rank", getattr(self.config, "gaussian_lora_rank", 8))),
+                    act_alpha=int(getattr(self.config, "gaussian_act_lora_alpha", getattr(self.config, "gaussian_lora_alpha", 16))),
+                    target_modules=targets,
+                    freeze_action_expert=not staged_training,
+                )
+            else:
+                from lingbotvla.models.vla.geometry.lora_setup import inject_vlm_lora
+
+                inject_vlm_lora(
+                    self.qwenvl_with_expert,
+                    rank=int(getattr(self.config, "gaussian_lora_rank", 8)),
+                    alpha=int(getattr(self.config, "gaussian_lora_alpha", 16)),
+                    target_modules=targets,
+                    freeze_action_expert=not staged_training,
+                )
         # [SIDA--]
         self.config.proj_width = qwenvl_with_export_config.qwen_expert_config.hidden_size
         self.config.initializer_range = getattr(qwenvl_with_export_config.qwen_expert_config, "initializer_range", None)
@@ -688,6 +703,19 @@ class FlowMatchingV2(FlowMatchingV1):
         image_pad_masks = einops.rearrange(image_pad_masks, "b n l -> b (n l)")
         visual_pos_masks = einops.rearrange(image_visual_masks, "b n l -> b (n l)")
         fake_image_ids = einops.rearrange(fake_image_ids, "b n l -> b (n l)")
+
+        # [SIDA++] OrthoGeo-VLA: light 2D patch token dropout in Stage 2 so the
+        # action expert cannot ignore the gs_3d KV cache.
+        drop_2d_prob = float(getattr(self.config, "gaussian_stage2_2d_token_dropout", 0.0))
+        if (
+            self.training
+            and self.enable_gaussian_3d
+            and getattr(self, "_gaussian_active_stage", None) == 2
+            and drop_2d_prob > 0.0
+        ):
+            keep_mask = torch.rand(image_pad_masks.shape, device=image_pad_masks.device) >= drop_2d_prob
+            image_pad_masks = image_pad_masks & keep_mask.to(dtype=image_pad_masks.dtype)
+        # [SIDA--]
 
         lang_emb = self.qwenvl_with_expert.embed_language_tokens(lang_tokens).to(dtype=embed_dtype)
 
@@ -981,6 +1009,11 @@ class FlowMatchingV2(FlowMatchingV1):
             self.config.gaussian_depth_current_frame_weight = base_current * world_multiplier
         if depth_weight is not None:
             self.config.gaussian_depth_loss_weight = float(depth_weight)
+        dual_lora_layers = 0
+        if getattr(self, "_gaussian_dual_lora", False):
+            from lingbotvla.models.vla.geometry.lora_setup import set_vlm_dual_lora_stage
+
+            dual_lora_layers = set_vlm_dual_lora_stage(self.qwenvl_with_expert, stage)
         self._gaussian_active_stage = stage
         return {
             "stage": stage,
@@ -988,6 +1021,7 @@ class FlowMatchingV2(FlowMatchingV1):
             "depth_weight": float(self.config.gaussian_depth_loss_weight),
             "action_expert_trainable": bool(action_expert_trainable),
             "action_loss_enabled": bool(self._gaussian_action_loss_enabled),
+            "dual_lora_layers": dual_lora_layers,
         }
 
     def get_gaussian_stage_state(self) -> dict:
@@ -1072,6 +1106,19 @@ class FlowMatchingV2(FlowMatchingV1):
         primary_name, primary_index = view_specs[0]
         primary_target = targets[primary_name]
         target_hw = (primary_target.shape[-2], primary_target.shape[-1])
+        fusion_drop_prob = 0.0
+        effective_fusion_alpha = float(getattr(self.config, "gaussian_image_fusion_alpha", 1.0))
+        if self.training and bool(getattr(self.config, "gaussian_fusion_alpha_anneal", False)):
+            import math
+            step_now = float(getattr(self, "_gaussian_debug_train_step", 0))
+            stage1_steps = max(float(getattr(self.config, "gaussian_stage1_steps", 9000)), 1.0)
+            progress = min(1.0, max(0.0, step_now / stage1_steps))
+            min_alpha = float(getattr(self.config, "gaussian_fusion_min_alpha", 0.0))
+            if progress >= 0.3:
+                decay = 0.5 * (1.0 + math.cos(math.pi * (progress - 0.3) / 0.7))
+                effective_fusion_alpha = min_alpha + (effective_fusion_alpha - min_alpha) * decay
+            self.gaussian_decoder.set_image_fusion_alpha(effective_fusion_alpha)
+            fusion_drop_prob = float(getattr(self.config, "gaussian_fusion_max_drop_prob", 0.5)) * progress
         gaussian_params = self.gaussian_decoder(
             tokens,
             intrinsics=camera_intrinsics,
@@ -1079,6 +1126,7 @@ class FlowMatchingV2(FlowMatchingV1):
             target_hw=target_hw,
             view_index=primary_index,
             images=primary_target,
+            fusion_drop_prob=fusion_drop_prob,
         )
 
         lpips_fn = self._gaussian_lpips_holder[0] if self._gaussian_lpips_holder else None
@@ -1439,6 +1487,22 @@ class FlowMatchingV2(FlowMatchingV1):
             gaussian_depth_targets=gaussian_depth_targets,
         )
         align_metrics = dict(gaussian_render_metrics)
+        # [SIDA++] OrthoGeo-VLA: orthogonal subspace penalty between Act-LoRA and frozen Geo-LoRA in Stage 2
+        ortho_weight = float(getattr(self.config, "gaussian_ortho_loss_weight", 0.0))
+        if (
+            self.training
+            and getattr(self, "_gaussian_dual_lora", False)
+            and getattr(self, "_gaussian_active_stage", None) == 2
+            and ortho_weight > 0.0
+        ):
+            from lingbotvla.models.vla.geometry.lora_setup import compute_vlm_dual_lora_ortho_loss
+
+            loss_ortho = compute_vlm_dual_lora_ortho_loss(self.qwenvl_with_expert).to(
+                device=loss_gaussian.device, dtype=loss_gaussian.dtype
+            )
+            loss_gaussian = loss_gaussian + ortho_weight * loss_ortho
+            align_metrics["gaussian_render/ortho_loss"] = loss_ortho.detach()
+        # [SIDA--]
         if self.use_depth_align:
             loss_depth, loss_future_depth, depth_preds, future_depth_preds = self.depth_emb_forward(outputs_embeds, depth_targets, img_masks,future_depth_targets,)
             loss_depth = loss_depth * self.config.align_params["depth_loss_weight"]

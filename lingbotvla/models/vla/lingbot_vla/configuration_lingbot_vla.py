@@ -145,6 +145,14 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_lora_rank: int = 8,
         gaussian_lora_alpha: int = 16,
         gaussian_vlm_lora_targets: Optional[list] = None,
+        gaussian_dual_lora: bool = False,
+        gaussian_act_lora_rank: int = 8,
+        gaussian_act_lora_alpha: int = 16,
+        gaussian_ortho_loss_weight: float = 0.05,
+        gaussian_fusion_alpha_anneal: bool = False,
+        gaussian_fusion_min_alpha: float = 0.0,
+        gaussian_fusion_max_drop_prob: float = 0.5,
+        gaussian_stage2_2d_token_dropout: float = 0.0,
         # [SIDA--]
 
         **kwargs
@@ -214,6 +222,14 @@ class LingbotVLAConfig(PretrainedConfig):
             if gaussian_vlm_lora_targets is not None
             else ("q_proj", "k_proj", "v_proj", "o_proj")
         )
+        self.gaussian_dual_lora = gaussian_dual_lora
+        self.gaussian_act_lora_rank = gaussian_act_lora_rank
+        self.gaussian_act_lora_alpha = gaussian_act_lora_alpha
+        self.gaussian_ortho_loss_weight = gaussian_ortho_loss_weight
+        self.gaussian_fusion_alpha_anneal = gaussian_fusion_alpha_anneal
+        self.gaussian_fusion_min_alpha = gaussian_fusion_min_alpha
+        self.gaussian_fusion_max_drop_prob = gaussian_fusion_max_drop_prob
+        self.gaussian_stage2_2d_token_dropout = gaussian_stage2_2d_token_dropout
         # [SIDA--]
         self.train_expert_only = train_expert_only
         self.use_cache = False

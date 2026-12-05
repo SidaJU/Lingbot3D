@@ -489,7 +489,8 @@ class FeatureTransform:
         for camera_key in ('camera_intrinsics', 'camera_extrinsics', 'camera_cam2world', 'camera_valid_mask'):
             if camera_key in item:
                 batch_dict[camera_key] = item[camera_key]
-        for key in ("gaussian_depth_targets", "contact_geometry_targets"):
+        for key in ("gaussian_depth_targets", "contact_geometry_targets",
+                    "contact_normal_q127", "contact_normal_cached"):
             if key in item:
                 batch_dict[key] = item[key]
         # [SIDA--]

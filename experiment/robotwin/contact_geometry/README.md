@@ -46,6 +46,23 @@ EPISODE_INDEX=0
 
 The exporter checks the HDF5 SHA-256, reads the actual LeRobot Parquet state, and masks frames with inconsistent labels across duplicate states. Probabilities use the original 0.2 s first-contact target and separate left/right channels. Distances and signed distances use meters and the pre-contact mask. The raw sidecar also keeps per-finger poses, the tracked world-space contact point and local near-surface SDF samples. The first training variant uses the SDF value at the tracked contact point. A query-conditioned dense SDF or per-Gaussian contact map requires spatial and visibility validation.
 
+## Cache the top-view MoGe normals
+
+Use the actual LeRobot image column and the same image size as the training loader.
+The exporter stores quantized XYZ directions per frame. Invalid pixels are encoded
+as zero and valid directions are renormalized in the training loss.
+
+```bash
+python "$CG/export_normal_targets.py" \
+  --lerobot-root "$LEROBOT" --teacher models/moge-2-vitb-normal/model.pt \
+  --output-dir "data/normal_sidecars/$DATASET" --threads 6
+```
+
+The training launcher loads these caches when the normal loss is active, falling
+back to the existing online MoGe targets for episodes without caches. Cached
+targets use unaugmented RGB. The replay sidecars and the MoGe normal cache can
+be generated independently.
+
 ## Train controlled ablations
 
 Use the same backbone and teachers as the static baseline. The normal objective reuses the baseline `models/moge-2-vitb-normal/model.pt` through the existing MoGe depth pass. The normal head adds XYZ components per Gaussian in top-camera coordinates with masked cosine supervision. The event, distance and signed-distance heads consume the pooled post-VLM `gs_3d` span. The output of these training heads is never passed to the action expert. The training scripts continue to save checkpoints under `runs/`. The `models/contact_geometry_field/` directory is reserved for local experiment weights.
@@ -57,8 +74,10 @@ bash "$CG/run_training.sh" event-distance
 bash "$CG/run_training.sh" event-distance-sdf
 bash "$CG/run_training.sh" normal
 bash "$CG/run_training.sh" normal-event
+bash "$CG/run_training.sh" full
 ```
 
-Match the data manifest, weights, stage schedule, distributed settings and evaluation seeds between runs. Use the same trailing training overrides in all modes when adapting the run to a different machine. The initial auxiliary loss weights are 0.02 each. `CONTACT_GEOMETRY_SIDECARS` selects an alternative aligned label root. TensorBoard records the loss and valid label counts under `training/contact_geometry/`.
+Match the data manifest, weights, stage schedule, distributed settings and evaluation seeds between runs. To run a lift_pot-only comparison, pass
+`--data.train_path ./data/training_data/robotwin_lift_pot_clean_contact.txt` to both the baseline and the method. Use the same trailing training overrides in all modes when adapting the run to a different machine. The initial auxiliary loss weights are 0.02 each. `CONTACT_GEOMETRY_SIDECARS` selects an alternative aligned label root. TensorBoard records the loss and valid label counts under `training/contact_geometry/`.
 
 Existing clean episodes 0–4 produced 560 aligned **raw HDF5** frames, with 16 left and 15 right positive contact labels. Each episode also contains 600 fingertip-local SDF queries. The remapping smoke test uses a LeRobot-format Parquet fixture made from raw episode 0. Formal LeRobot alignment needs the corresponding converted dataset. Benchmark results require training and held-out rollout evaluation.

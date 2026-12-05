@@ -277,6 +277,16 @@ class VLADataset(Dataset):
             self.contact_geometry_index = ContactGeometryIndex(contact_root, repo_id, expected_episode_lengths)
             self.feature_transform.feature_to_keep.add("contact_geometry_targets")
 
+        self.contact_normal_index = None
+        normal_root = getattr(dataset_config, "contact_normal_root", None)
+        if normal_root:
+            from ...models.vla.geometry.contact_metadata import ContactNormalIndex
+
+            if image_augment:
+                raise ValueError("Cached contact normals require unaugmented camera_top images")
+            self.contact_normal_index = ContactNormalIndex(normal_root, repo_id, expected_episode_lengths, image_size)
+            self.feature_transform.feature_to_keep.update({"contact_normal_q127", "contact_normal_cached"})
+
         self.return_item = return_item
         self.transform = transform
 
@@ -337,6 +347,12 @@ class VLADataset(Dataset):
             frame_index = int(torch.as_tensor(raw_item["frame_index"]).reshape(-1)[0].item())
             labels = self.contact_geometry_index.for_frame(episode_index, frame_index)
             raw_item["contact_geometry_targets"] = torch.from_numpy(labels)
+        if self.contact_normal_index is not None:
+            episode = int(torch.as_tensor(raw_item["episode_index"]).reshape(-1)[0].item())
+            frame = int(torch.as_tensor(raw_item["frame_index"]).reshape(-1)[0].item())
+            normal, cached = self.contact_normal_index.for_frame(episode, frame)
+            raw_item["contact_normal_q127"] = torch.from_numpy(normal)
+            raw_item["contact_normal_cached"] = torch.tensor(cached)
         # [SIDA++] add by SidaZhu for optional per-frame camera metadata
         if self.camera_metadata_index is not None:
             episode_index = int(torch.as_tensor(raw_item["episode_index"]).reshape(-1)[0].item())

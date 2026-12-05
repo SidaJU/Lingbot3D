@@ -23,6 +23,8 @@ log.txt
 /models/contact_geometry_field/*
 !/models/contact_geometry_field/.gitkeep
 /data/contact_sidecars/
+/data/contact_sidecars_raw/
+/data/normal_sidecars/
 /generate_all_logs/
 *.log
 third_party/DepthAnythingV2/

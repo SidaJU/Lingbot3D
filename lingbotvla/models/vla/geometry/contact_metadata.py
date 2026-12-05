@@ -37,3 +37,33 @@ class ContactGeometryIndex:
         if values is None:
             return np.zeros((5, 2), dtype=np.float32)
         return values[frame].copy()
+
+
+class ContactNormalIndex:
+    """Read cached MoGe directions for the exact LeRobot top-view training frame."""
+
+    def __init__(self, root, repo_id, frame_counts, image_size):
+        self.root = Path(root) / Path(repo_id).name
+        self.frame_counts = frame_counts
+        self.image_shape = (*image_size, 3)
+        self.empty = np.zeros(self.image_shape, dtype=np.int8)
+
+    @lru_cache(maxsize=2)
+    def _episode(self, episode):
+        path = self.root / f"episode_{episode:06d}.normal.npz"
+        if not path.is_file():
+            return None
+        with np.load(path, allow_pickle=False) as labels:
+            if (labels["coordinate"].item() != "lerobot" or labels["episode_index"].item() != episode
+                    or labels["camera"].item() != "observation.images.cam_high"):
+                raise ValueError(f"Normal sidecar frame or camera identity does not match: {path}")
+            values = labels["normal_q127"]
+        if values.dtype != np.int8 or values.shape != (self.frame_counts[episode], *self.image_shape):
+            raise ValueError(f"Normal sidecar dimensions do not match the LeRobot episode: {path}")
+        return values
+
+    def for_frame(self, episode, frame):
+        if not 0 <= episode < len(self.frame_counts) or not 0 <= frame < self.frame_counts[episode]:
+            raise IndexError(f"Invalid LeRobot normal frame {episode}/{frame} for {self.root}")
+        values = self._episode(episode)
+        return (self.empty.copy(), False) if values is None else (values[frame].copy(), True)

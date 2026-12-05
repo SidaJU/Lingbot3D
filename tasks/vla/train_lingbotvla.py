@@ -387,6 +387,7 @@ class MyTrainingArguments(TrainingArguments):
 @dataclass
 class MyDataArguments(DataArguments):
     contact_geometry_root: Optional[str] = None
+    contact_normal_root: Optional[str] = None
     source_name: str = field(
         default=None,
         metadata={"help": "Source name of dataset."},
@@ -994,6 +995,8 @@ def main():
                 pil_images = micro_batch.pop('pil_images', None)
                 render_target_images = pil_images
                 gaussian_depth_targets = micro_batch.pop('gaussian_depth_targets', None)
+                cached_normal = micro_batch.pop("contact_normal_q127", None)
+                has_cached_normal = micro_batch.pop("contact_normal_cached", None)
                 # [SIDA--]
                 if use_depth_align:
                     with torch.no_grad():
@@ -1007,6 +1010,12 @@ def main():
                             depth_targets, cls_token = current[:2]
                             if use_contact_normals:
                                 contact_normal_target = current[2]
+                                if cached_normal is not None:
+                                    contact_normal_target = torch.where(
+                                        has_cached_normal[:, None, None, None],
+                                        cached_normal.float() / 127.0,
+                                        contact_normal_target,
+                                    )
                             if use_future_depth:
                                 future_depth_targets, future_cls_token = get_depth_target(depth_model_type, (moge_model, morgbd_model), future_pil_images)
                         if use_future_video:

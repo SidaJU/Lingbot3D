@@ -1003,6 +1003,7 @@ def main():
                 gaussian_past_depth_targets = micro_batch.pop('gaussian_past_depth_targets', None)
                 gaussian_past_depth_valid = micro_batch.pop('gaussian_past_depth_valid', None)
                 future_pil_images = micro_batch.pop('future_pil_images', None)
+                future_gaussian_rgb_valid = micro_batch.pop('future_gaussian_rgb_valid', None)
                 gaussian_flow_targets = micro_batch.pop('gaussian_flow_targets', None)
                 if gaussian_flow_targets is None:
                     gaussian_flow_targets = micro_batch.pop('future_flow_3d', None)
@@ -1059,6 +1060,10 @@ def main():
                             future_pil_images[:, :, :1]
                             if future_pil_images is not None and future_pil_images.ndim == 6
                             else future_pil_images
+                        ),
+                        future_gaussian_rgb_valid=(
+                            future_gaussian_rgb_valid[:, :, :1]
+                            if future_gaussian_rgb_valid is not None else None
                         ),
                         gaussian_flow_targets=gaussian_flow_targets,
                         gaussian_flow_valid_mask=gaussian_flow_valid_mask,

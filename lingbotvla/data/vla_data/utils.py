@@ -342,6 +342,18 @@ class FeatureTransform:
         for feature in self.feature_to_keep:
             if feature in item:
                 out_item[feature] = item[feature]
+
+        if self.use_future_image and getattr(self.model_config, "gaussian_world_model", False):
+            future_rgb_is_pad = {}
+            for image_key in self.images:
+                # LeRobot attaches padding flags to the original camera key.
+                source_key = self.key_mapping.get(image_key, {}).get("origin_keys", image_key)
+                if not isinstance(source_key, str):
+                    continue
+                pad_key = f"{source_key}_is_pad"
+                if pad_key in item:
+                    future_rgb_is_pad[image_key] = item[pad_key][self.current_image_index + 1:].bool()
+            out_item["future_gaussian_rgb_is_pad"] = future_rgb_is_pad
         
         if len(self.actions_convert_from_state)>0 and w_action:
             for action_feature in self.actions:
@@ -438,6 +450,7 @@ class FeatureTransform:
         state = prepare_state(batch_dict, self.model_config.max_state_dim) 
         actions = prepare_action(batch_dict, self.model_config.max_action_dim)
         return_image_grid_thw = getattr(self.model_config, "return_image_grid_thw", False)
+        future_gaussian_rgb_valid = None
         if not self.disabled_image_features:
             (
                 images,
@@ -460,6 +473,7 @@ class FeatureTransform:
                 future_image_keys = list(batch_dict["future_image"].keys())
                 future_frames = next(iter(batch_dict["future_image"].values())).shape[0]
                 future_pil_frames = []
+                future_view_masks = []
                 for future_idx in range(future_frames):
                     future_obs = {
                         **batch_dict,
@@ -468,7 +482,7 @@ class FeatureTransform:
                             for key in future_image_keys
                         },
                     }
-                    _, _, future_pil, _ = prepare_images(
+                    _, future_view_mask, future_pil, _ = prepare_images(
                         self.processor.image_processor, future_obs,
                         image_keys=self.feature_config.images,
                         train=self.image_augment and not policy_eval,
@@ -478,7 +492,14 @@ class FeatureTransform:
                     )
                     if torch.is_tensor(future_pil):
                         future_pil_frames.append(future_pil)
+                        future_view_masks.append(future_view_mask)
                 future_pil_images = torch.stack(future_pil_frames, dim=0) if future_pil_frames else None
+                if future_pil_frames and "future_gaussian_rgb_is_pad" in item:
+                    future_gaussian_rgb_valid = torch.stack(future_view_masks, dim=0)
+                    pad_map = item["future_gaussian_rgb_is_pad"]
+                    for view_index, image_key in enumerate(self.feature_config.images):
+                        if image_key in pad_map:
+                            future_gaussian_rgb_valid[:, view_index] &= ~pad_map[image_key]
             else:
                 future_pil_images = None
         else:
@@ -554,8 +575,9 @@ class FeatureTransform:
             if past_rgb_valid is not None:
                 batch_dict['gaussian_past_rgb_valid'] = past_rgb_valid
             if self.use_future_image:
-                #assert future_pil_images is not None and future_pil_images is not []:
                 batch_dict['future_pil_images'] = future_pil_images
+                if future_gaussian_rgb_valid is not None:
+                    batch_dict['future_gaussian_rgb_valid'] = future_gaussian_rgb_valid
         return batch_dict
 
     def unapply(self, item):

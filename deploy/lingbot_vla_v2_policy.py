@@ -214,6 +214,7 @@ class LingbotVLAv2Server:
         use_bf16=True,
         use_fp32=False,
         use_compile=False,
+        disable_gs3d_at_inference=False,
     ) -> None:
         assert not (use_bf16 and use_fp32), 'Bfloat16 or Float32!!!'
         self.adaptive_ensemble_alpha = adaptive_ensemble_alpha
@@ -225,6 +226,7 @@ class LingbotVLAv2Server:
         self.task_description = None
 
         self.use_compile = use_compile
+        self.disable_gs3d_at_inference = bool(disable_gs3d_at_inference)
         apply_lingbot_qwen3_vl_patch()
 
         self.vla = self.load_vla(path_to_pi_model)
@@ -326,6 +328,7 @@ class LingbotVLAv2Server:
             config.vocab_size = training_config['model']['vocab_size']
         # config.num_steps = 4
         config.use_cache = True # is necessary in inference
+        config.disable_gs3d_at_inference = bool(self.disable_gs3d_at_inference)
         # load processors
         self.processor = build_processor(base_model_path)
         self.language_tokenizer = self.processor.tokenizer
@@ -351,6 +354,7 @@ class LingbotVLAv2Server:
             self.robot_norm_path = data_config.norm_stats_file
 
         print('Model initialized ... ')
+        print(f'3D prefix at inference: {"DISABLED" if self.disable_gs3d_at_inference else "enabled"}')
 
         return self.vla
 
@@ -608,6 +612,13 @@ def main():
         default=True,
     )
 
+    parser.add_argument(
+        "--disable_gs3d_at_inference",
+        type=str2bool,
+        default=False,
+        help="Skip inserting gs_3d tokens at inference while still loading the full checkpoint.",
+    )
+
     args = parser.parse_args()
 
     model = LingbotVLAv2Server(
@@ -617,6 +628,7 @@ def main():
         use_bf16=args.use_bf16,
         use_fp32=args.use_fp32,
         use_compile=args.use_compile,
+        disable_gs3d_at_inference=args.disable_gs3d_at_inference,
     )
     model_server = WebsocketPolicyServer(model, port=args.port)
     model_server.serve_forever()

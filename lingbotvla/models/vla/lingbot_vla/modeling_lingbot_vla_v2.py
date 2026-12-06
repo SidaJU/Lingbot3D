@@ -514,6 +514,9 @@ class FlowMatchingV2(FlowMatchingV1):
 
         # [SIDA++] add by SidaZhu for the single-step Gaussian 3D prefix adapter
         self.enable_gaussian_3d = bool(getattr(self.config, "enable_gaussian_3d", False))
+        self.disable_gs3d_at_inference = bool(
+            getattr(self.config, "disable_gs3d_at_inference", False)
+        )
         self.gaussian_num_tokens = int(getattr(self.config, "gaussian_num_tokens", 256))
         if self.enable_gaussian_3d:
             vlm_hidden_size = int(self.qwenvl_with_expert.qwenvl.config.text_config.hidden_size)
@@ -615,6 +618,8 @@ class FlowMatchingV2(FlowMatchingV1):
         lang_masks,
         image_grid_thw=None,
         gaussian_rgb_images=None,
+        gs3d_override=None,
+        capture_gs3d=False,
     ):
         if image_grid_thw is None:
             raise ValueError("LingbotVlaV2Policy requires image_grid_thw from the Qwen3-VL image processor.")
@@ -693,7 +698,8 @@ class FlowMatchingV2(FlowMatchingV1):
 
         # [SIDA++] add by SidaZhu for single-step 3D prefix token generation
         gaussian_3d_tokens = None
-        if self.enable_gaussian_3d:
+        use_gs3d_prefix = self.enable_gaussian_3d and not self.disable_gs3d_at_inference
+        if use_gs3d_prefix:
             if self.gaussian_3d_adapter is None or self.gaussian_vggt is None:
                 raise RuntimeError("Gaussian 3D is enabled but VGGT/adapter was not initialized")
             if gaussian_rgb_images is None:
@@ -712,9 +718,25 @@ class FlowMatchingV2(FlowMatchingV1):
                 self._gaussian_vggt_depth = None
                 self._gaussian_vggt_depth_conf = None
             gaussian_3d_tokens = self.gaussian_3d_adapter(vggt_features).to(dtype=embed_dtype)
+        # [SIDA++] prefix intervention probes (optional, default-off)
+        if capture_gs3d and gaussian_3d_tokens is not None:
+            self._captured_gs3d = gaussian_3d_tokens.detach().clone()
+        self._gs3d_override_count = int(getattr(self, "_gs3d_override_count", 0))
+        if gs3d_override is not None:
+            if gaussian_3d_tokens is None:
+                raise RuntimeError("gs3d_override requires gs_3d prefix to be enabled")
+            if tuple(gs3d_override.shape) != tuple(gaussian_3d_tokens.shape):
+                raise ValueError(
+                    f"gs3d_override shape {tuple(gs3d_override.shape)} != "
+                    f"expected {tuple(gaussian_3d_tokens.shape)}"
+                )
+            gaussian_3d_tokens = gs3d_override.to(
+                device=gaussian_3d_tokens.device, dtype=gaussian_3d_tokens.dtype
+            )
+            self._gs3d_override_count += 1
         # [SIDA--]
 
-        if (self.use_depth_align or self.enable_gaussian_3d) and self.align_type == "query":
+        if (self.use_depth_align or use_gs3d_prefix) and self.align_type == "query":
             align_embs = None
             align_pad_masks = None
             fake_align_ids = None
@@ -795,7 +817,7 @@ class FlowMatchingV2(FlowMatchingV1):
                     "future_video_share_future_depth_query",
                     False,
                 ),
-                use_gs_3d=self.enable_gaussian_3d,
+                use_gs_3d=use_gs3d_prefix,
             ):
                 if segment_name == "language":
                     _append(
@@ -1538,14 +1560,22 @@ class FlowMatchingV2(FlowMatchingV1):
         noise=None,
         image_grid_thw=None,
         gaussian_rgb_images=None,
+        gs3d_override=None,
+        capture_gs3d=False,
+        block_gs3d_to_action=False,
     ) -> Tensor:
         """Do a full Qwen3-VL inference forward and compute the action."""
         bsize = state.shape[0]
         device = state.device
         dtype = state.dtype
 
-        # [SIDA++] Gaussian 3D: inference must still build the 3D prefix from raw RGB.
-        if self.enable_gaussian_3d and gaussian_rgb_images is None:
+        # [SIDA++] Gaussian 3D: inference must still build the 3D prefix from raw RGB,
+        # unless 3D token insertion is explicitly disabled for this inference run.
+        if (
+            self.enable_gaussian_3d
+            and not self.disable_gs3d_at_inference
+            and gaussian_rgb_images is None
+        ):
             raise ValueError(
                 "Gaussian 3D inference requires raw multi-view RGB (gaussian_rgb_images / "
                 "observation['pil_images']); the VLM-processed 'images' tensor is not sufficient "
@@ -1574,6 +1604,8 @@ class FlowMatchingV2(FlowMatchingV1):
             lang_masks,
             image_grid_thw=image_grid_thw,
             gaussian_rgb_images=gaussian_rgb_images,
+            gs3d_override=gs3d_override,
+            capture_gs3d=capture_gs3d,
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
 
@@ -1615,6 +1647,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 x_t,
                 expanded_time,
                 prefix_position_ids=prefix_position_ids,
+                block_gs3d_to_action=block_gs3d_to_action,
             )
 
             x_t += dt * v_t
@@ -1630,6 +1663,7 @@ class FlowMatchingV2(FlowMatchingV1):
         x_t,
         timestep,
         prefix_position_ids=None,
+        block_gs3d_to_action=False,
     ):
         """Predict velocity at time t using cached Qwen3-VL prefix states."""
         if prefix_position_ids is None:
@@ -1651,6 +1685,22 @@ class FlowMatchingV2(FlowMatchingV1):
         )
         suffix_att_2d_masks = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
         full_att_2d_masks = torch.cat([prefix_pad_2d_masks, suffix_att_2d_masks], dim=2)
+        use_gs3d_prefix = self.enable_gaussian_3d and not self.disable_gs3d_at_inference
+        if block_gs3d_to_action and use_gs3d_prefix:
+            gs_spans = prefix_query_token_spans(
+                prefix_len=prefix_len,
+                num_task_tokens=self.num_task_tokens,
+                use_depth_align=self.use_depth_align,
+                use_future_depth=self.use_future_depth,
+                use_future_video=self.use_future_video,
+                use_future_video_cls=self.use_future_video_cls,
+                use_future_video_patch=self.use_future_video_patch,
+                future_video_share_future_depth_query=self.future_video_share_future_depth_query,
+                use_gs_3d=use_gs3d_prefix,
+                num_gs_tokens=self.gaussian_num_tokens,
+            )
+            gs_start, gs_end = gs_spans["gs_3d"]
+            full_att_2d_masks[:, :, gs_start:gs_end] = False
         if self.block_future_depth_to_action:
             # Query rows here are all suffix (state/action), so row start is 0.
             full_att_2d_masks = block_suffix_to_fv_(

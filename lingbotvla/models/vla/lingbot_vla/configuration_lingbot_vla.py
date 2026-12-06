@@ -95,6 +95,7 @@ class LingbotVLAConfig(PretrainedConfig):
 
         # [SIDA++] add by SidaZhu for the optional Gaussian 3D prefix branch
         enable_gaussian_3d: bool = False,
+        disable_gs3d_at_inference: bool = False,
         gaussian_num_tokens: int = 256,
         gaussian_output_grid_size: int = 256,
         gaussian_adapter_dim: int = 512,
@@ -156,6 +157,7 @@ class LingbotVLAConfig(PretrainedConfig):
         self.train_state_proj = train_state_proj
         # [SIDA++] add by SidaZhu for Gaussian 3D configuration
         self.enable_gaussian_3d = enable_gaussian_3d
+        self.disable_gs3d_at_inference = disable_gs3d_at_inference
         self.gaussian_num_tokens = gaussian_num_tokens
         self.gaussian_output_grid_size = gaussian_output_grid_size
         self.gaussian_adapter_dim = gaussian_adapter_dim

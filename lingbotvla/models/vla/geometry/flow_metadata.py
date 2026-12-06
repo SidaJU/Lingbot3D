@@ -43,8 +43,15 @@ class FlowSidecarIndex:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("format") != FLOW_MANIFEST_FORMAT:
             raise ValueError(f"unsupported flow manifest format in {manifest_path}")
-        self.future_stride = int(manifest.get("future_stride", 49))
-        self.future_horizon = max(1, int(manifest.get("future_horizon", 1)))
+        if "future_stride" not in manifest or "future_horizon" not in manifest:
+            raise ValueError(f"flow manifest lacks stride/horizon fields: {manifest_path}")
+        self.future_stride = int(manifest["future_stride"])
+        self.future_horizon = int(manifest["future_horizon"])
+        if self.future_stride <= 0 or self.future_horizon <= 0:
+            raise ValueError(
+                f"invalid flow stride/horizon in {manifest_path}: "
+                f"{self.future_stride}/{self.future_horizon}"
+            )
         entries = manifest.get("episodes")
         if not isinstance(entries, list):
             raise ValueError(f"flow manifest has no episode list: {manifest_path}")
@@ -61,6 +68,14 @@ class FlowSidecarIndex:
         self._cache: OrderedDict[int, dict[str, np.ndarray]] = OrderedDict()
         self._cache_size = max(1, int(cache_size))
 
+    def _archive_int(self, archive, key: str, path: Path):
+        if key not in archive.files:
+            raise ValueError(f"flow sidecar {path} is missing {key}")
+        value = np.asarray(archive[key]).reshape(-1)
+        if value.size != 1:
+            raise ValueError(f"flow sidecar {path} has non-scalar {key}: shape {value.shape}")
+        return int(value[0])
+
     def _load_episode(self, episode_index: int) -> dict[str, np.ndarray]:
         if episode_index < 0 or episode_index >= len(self._sidecars):
             raise IndexError(
@@ -70,9 +85,40 @@ class FlowSidecarIndex:
         if not path.is_file():
             raise FileNotFoundError(f"flow sidecar does not exist: {path}")
         with np.load(path, allow_pickle=False) as archive:
+            schema_version = self._archive_int(archive, "schema_version", path)
+            if schema_version != FLOW_SIDECAR_FORMAT_VERSION:
+                raise ValueError(
+                    f"unsupported flow sidecar schema version in {path}: "
+                    f"{schema_version}, expected {FLOW_SIDECAR_FORMAT_VERSION}"
+                )
+            stride = self._archive_int(archive, "future_stride", path)
+            horizon = self._archive_int(archive, "future_horizon", path)
+            if stride != self.future_stride:
+                raise ValueError(
+                    f"flow sidecar {path} has future_stride={stride}, "
+                    f"manifest expects {self.future_stride}"
+                )
+            if horizon != self.future_horizon:
+                raise ValueError(
+                    f"flow sidecar {path} has future_horizon={horizon}, "
+                    f"manifest expects {self.future_horizon}"
+                )
             result = {key: np.asarray(archive[key]) for key in ("flow_2d", "flow_3d", "valid_mask")}
-            if int(np.asarray(archive.get("schema_version", FLOW_SIDECAR_FORMAT_VERSION)).item()) != FLOW_SIDECAR_FORMAT_VERSION:
-                raise ValueError(f"unsupported flow sidecar schema version in {path}")
+            f2, f3, mask = result["flow_2d"], result["flow_3d"], result["valid_mask"]
+            if f3.ndim != 5:
+                raise ValueError(
+                    f"flow sidecar {path} has flow_3d ndim={f3.ndim}, expected 5 "
+                    f"[T,Horizon,H,W,C]; 4D single-stride sidecars are rejected"
+                )
+            expected_h = self.future_horizon
+            if f3.shape[1] != expected_h:
+                raise ValueError(
+                    f"flow sidecar {path} has horizon={f3.shape[1]}, expected {expected_h}"
+                )
+            if f2.shape != (f3.shape[0], f3.shape[1], f3.shape[2], f3.shape[3], 2):
+                raise ValueError(f"flow_2d shape mismatch in {path}: {f2.shape}, flow_3d={f3.shape}")
+            if mask.shape != f3.shape[:4]:
+                raise ValueError(f"valid_mask shape mismatch in {path}: {mask.shape}, flow_3d={f3.shape}")
             expected = self.frame_counts[episode_index]
             for key, arr in result.items():
                 if expected and arr.shape[0] != expected:

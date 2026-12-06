@@ -47,6 +47,46 @@ CAMERA_NAME = "camera_top"
 SCHEMA_VERSION = 1
 
 
+def flow_sidecar_validation_error(
+    path: Path,
+    expected_frames: int | None = None,
+    future_stride: int | None = None,
+    future_horizon: int | None = None,
+) -> str | None:
+    """Return a rejection reason if a sidecar is not a valid 5-horizon file."""
+    if not path.is_file():
+        return f"{path} does not exist"
+    try:
+        with np.load(path, allow_pickle=False) as archive:
+            required = ("flow_2d", "flow_3d", "valid_mask", "future_stride", "future_horizon", "schema_version")
+            missing = [key for key in required if key not in archive.files]
+            if missing:
+                return f"missing keys {missing}"
+            schema = int(np.asarray(archive["schema_version"]).reshape(-1)[0])
+            if schema != SCHEMA_VERSION:
+                return f"schema_version={schema}, expected {SCHEMA_VERSION}"
+            stride = int(np.asarray(archive["future_stride"]).reshape(-1)[0])
+            horizon = int(np.asarray(archive["future_horizon"]).reshape(-1)[0])
+            if future_stride is not None and stride != int(future_stride):
+                return f"future_stride={stride}, expected {future_stride}"
+            if future_horizon is not None and horizon != int(future_horizon):
+                return f"future_horizon={horizon}, expected {future_horizon}"
+            f2 = np.asarray(archive["flow_2d"])
+            f3 = np.asarray(archive["flow_3d"])
+            mask = np.asarray(archive["valid_mask"])
+            if f3.ndim != 5:
+                return f"flow_3d ndim={f3.ndim}, expected 5 [T,K,H,W,C]"
+            if f2.shape != (f3.shape[0], f3.shape[1], f3.shape[2], f3.shape[3], 2):
+                return f"flow_2d shape {f2.shape} != expected from flow_3d {f3.shape}"
+            if mask.shape != f3.shape[:4]:
+                return f"valid_mask shape {mask.shape} != expected {f3.shape[:4]}"
+            if expected_frames is not None and f3.shape[0] != int(expected_frames):
+                return f"frames={f3.shape[0]}, expected {expected_frames}"
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--datasets-root", type=Path, default=Path("data/datasets"))
@@ -155,7 +195,14 @@ def process_episode(name: str, episode: int, ds_root: Path, depth_root: Path,
     stem = f"episode_{episode:06d}"
     out_path = out_root / name / f"{stem}.flow.npz"
     if out_path.is_file() and not args.overwrite:
-        return {"episode": episode, "skipped": True}
+        err = flow_sidecar_validation_error(
+            out_path,
+            future_stride=args.future_stride,
+            future_horizon=max(1, int(args.future_horizon)),
+        )
+        if err is None:
+            return {"episode": episode, "skipped": True}
+        print(f"[INVALID] {out_path}: {err}; regenerating", flush=True)
 
     # Read RGB frames for this episode from parquet.
     files = sorted((ds_root / name / "data").rglob("*.parquet"))

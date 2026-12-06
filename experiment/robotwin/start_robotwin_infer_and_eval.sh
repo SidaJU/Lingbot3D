@@ -16,16 +16,20 @@
 #   --start_port        starting port (default: 9330)
 #   --pid_name          PID file prefix (default: test_pid)
 #   --num_tasks         number of sim tasks, taken in order from the task list (default: 50, max: 50)
+#   --num_episodes      episodes per task (default: 50)
+#   --gpu_start         first physical GPU id (default: 0)
 #   --num_gpus          total GPUs (default: 1)
 #   --num_per_gpu       inference servers per GPU (default: 1)
 #   --use_length        chunk length (default: 50)
 #   --robo_name         robot config name (default: robotwin)
 #   --video_fps         video recording fps (default: 10)
 #   --no_video          disable video recording to speed up simulation
+#   --no_gs3d_at_inference  skip gs_3d token insertion at inference (no-3D control arm)
 #   --use_bf16          use bfloat16 inference (default: False)
 #   --use_fp32          use float32 inference (default: True; release reproduction setting)
 #   --use_compile       enable model compile in policy inference (default: True)
 #   --task_config       RoboTwin task config (default: demo_clean, or $TASK_CONFIG)
+#   --task_name         run a single named RoboTwin task, e.g. stack_blocks_three (or $TASK_NAME)
 #   --keep_inference    keep inference servers resident after simulation
 #
 # Examples:
@@ -49,6 +53,8 @@ conda_sh="${CONDA_SH:-/path/to/miniconda3/etc/profile.d/conda.sh}"
 start_port=9330
 pid_name="test_pid"
 num_tasks=50
+num_episodes=50
+gpu_start=0
 num_gpus=1
 num_per_gpu=1
 use_length=50
@@ -57,10 +63,14 @@ use_fp32=True
 use_compile=True
 robo_name="robotwin"
 video_fps=10
-enable_video=True
-keep_inference=false
 enable_video=False
+video_explicit=False
+keep_inference=false
+save_trajectory=False
+no_gs3d_at_inference=false
+episode_aligned=False
 task_config="${TASK_CONFIG:-demo_clean}"
+task_name="${TASK_NAME:-}"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -72,6 +82,8 @@ while [[ $# -gt 0 ]]; do
         --start_port)        start_port="$2";        shift 2 ;;
         --pid_name)          pid_name="$2";          shift 2 ;;
         --num_tasks)         num_tasks="$2";         shift 2 ;;
+        --num_episodes)      num_episodes="$2";      shift 2 ;;
+        --gpu_start)         gpu_start="$2";         shift 2 ;;
         --num_gpus)          num_gpus="$2";          shift 2 ;;
         --num_per_gpu)       num_per_gpu="$2";       shift 2 ;;
         --use_length)        use_length="$2";        shift 2 ;;
@@ -80,9 +92,14 @@ while [[ $# -gt 0 ]]; do
         --use_compile)       use_compile="$2";     shift 2 ;;
         --robo_name)         robo_name="$2";         shift 2 ;;
         --task_config)       task_config="$2";       shift 2 ;;
+        --task_name)         task_name="$2";         shift 2 ;;
         --video_fps)         video_fps="$2";         shift 2 ;;
-        --no_video)          enable_video=False;     shift ;;
+        --no_video)          enable_video=False; video_explicit=True; shift ;;
+        --save_video)        enable_video=True;  video_explicit=True; shift ;;
+        --save_trajectory)   save_trajectory=True; shift ;;
         --keep_inference)    keep_inference=true;    shift ;;
+        --no_gs3d_at_inference) no_gs3d_at_inference=true; shift ;;
+        --episode_aligned)   episode_aligned=True; shift ;;
         --inference_env)     inference_env="$2";     shift 2 ;;
         --sim_env)           sim_env="$2";           shift 2 ;;
         --conda_sh)          conda_sh="$2";          shift 2 ;;
@@ -99,6 +116,8 @@ while [[ $# -gt 0 ]]; do
             echo "  --start_port        starting port (default: 9330)"
             echo "  --pid_name          PID file prefix (default: test_pid)"
             echo "  --num_tasks         number of sim tasks (default: 50, max: 50)"
+            echo "  --num_episodes      episodes per task (default: 50)"
+            echo "  --gpu_start         first physical GPU id (default: 0)"
             echo "  --num_gpus          total GPUs (default: 1)"
             echo "  --num_per_gpu       inference servers per GPU (default: 1)"
             echo "  --use_length        chunk length (default: 50)"
@@ -107,14 +126,32 @@ while [[ $# -gt 0 ]]; do
             echo "  --use_compile       enable model compile (default: True)"
             echo "  --robo_name         robot config name (default: robotwin)"
             echo "  --task_config       RoboTwin task config (default: demo_clean)"
+            echo "  --task_name         run a single named RoboTwin task, e.g. stack_blocks_three"
             echo "  --keep_inference    keep inference servers resident after simulation"
             echo "  --video_fps         video recording fps (default: 10)"
-            echo "  --no_video          disable video recording to speed up simulation"
+            echo "  --no_video          disable video recording to speed up simulation (default)"
+            echo "  --save_video        save per-episode success/failure videos"
+            echo "  --save_trajectory   save per-episode state/action/latency trajectory logs"
+            echo "  --no_gs3d_at_inference  skip gs_3d token insertion at inference (no-3D control arm)"
+            echo "  --episode_aligned   fix per-seed instruction generation/selection for paired episodes"
             exit 0 ;;
         *)
             echo -e "\033[31mUnknown argument: $1\033[0m"; exit 1 ;;
     esac
 done
+
+# All path joins below assume a trailing slash (e.g. "${inference_workdir}experiment/...").
+inference_workdir="${inference_workdir%/}/"
+
+if [ -n "$task_name" ]; then
+    num_tasks=1
+fi
+
+# Trajectory logging is most useful together with videos; enable both unless
+# video was explicitly disabled or enabled by the caller.
+if [ "$save_trajectory" = True ] && [ "$video_explicit" = False ]; then
+    enable_video=True
+fi
 
 
 # ===== Common environment =====
@@ -218,12 +255,30 @@ task_list_all=("lift_pot" "hanging_mug" "stack_bowls_three" "scan_object" "hando
 
 # Build the sim task queue
 task_queue=()
-for i in $(seq 0 $((num_tasks-1))); do
-    task_queue+=("${task_list_all[$i]}")
-done
+if [ -n "$task_name" ]; then
+    task_found=false
+    for t in "${task_list_all[@]}"; do
+        if [ "$t" = "$task_name" ]; then
+            task_queue+=("$t")
+            task_found=true
+            break
+        fi
+    done
+    if [ "$task_found" != true ]; then
+        echo -e "\033[31mError: unknown task_name '${task_name}'\033[0m"
+        echo "Available tasks: ${task_list_all[*]}"
+        exit 1
+    fi
+    num_tasks=${#task_queue[@]}
+else
+    for i in $(seq 0 $((num_tasks-1))); do
+        task_queue+=("${task_list_all[$i]}")
+    done
+fi
 echo -e "\033[36mTasks this run (${num_tasks}): ${task_queue[*]}\033[0m"
+echo -e "\033[36mEpisodes per task: ${num_episodes}\033[0m"
 echo -e "\033[36mInference config: ${num_gpus} GPU x ${num_per_gpu} servers/GPU = ${num_slots} slots\033[0m"
-echo -e "\033[36mInference precision: use_bf16=${use_bf16}, use_fp32=${use_fp32}, use_compile=${use_compile}\033[0m"
+echo -e "\033[36mInference precision: use_bf16=${use_bf16}, use_fp32=${use_fp32}, use_compile=${use_compile}, no_gs3d_at_inference=${no_gs3d_at_inference}, episode_aligned=${episode_aligned}\033[0m"
 
 # ===== Common variables =====
 batch_time=$(date +%Y%m%d_%H%M%S)
@@ -252,10 +307,15 @@ declare -a result_status=()
 # ============================================================
 echo -e "\033[32m========== Starting inference side: ${num_slots} QwenPi servers, ports ${start_port}~$((start_port + num_slots - 1)) ==========\033[0m"
 
+extra_infer_args=""
+if [ "${no_gs3d_at_inference}" = true ]; then
+    extra_infer_args=" --disable_gs3d_at_inference true"
+fi
+
 cd "$inference_workdir" || { echo -e "\033[31mError: inference workdir ${inference_workdir} missing\033[0m"; exit 1; }
 
 for slot in $(seq 0 $((num_slots-1))); do
-    gpu_id=$(( slot % num_gpus ))
+    gpu_id=$(( gpu_start + slot % num_gpus ))
     port=$(( start_port + slot ))
 
     export CUDA_VISIBLE_DEVICES=${gpu_id}
@@ -275,7 +335,7 @@ for slot in $(seq 0 $((num_slots-1))); do
         --use_length '${use_length}' \
         --use_bf16 "${use_bf16}" \
         --use_fp32 "${use_fp32}" \
-        --use_compile "${use_compile}" \
+        --use_compile "${use_compile}"${extra_infer_args} \
         --port '${port}'" > "$log_file" 2>&1 &
 
     pid=$!
@@ -310,14 +370,13 @@ cd "$eval_workdir" || { echo -e "\033[31mError: sim workdir ${eval_workdir} miss
 # must live at <RoboTwin>/script/ for _camera_config.yml to be found.
 eval_client_src="${inference_workdir}experiment/robotwin/eval_policy_client_lingbotvla.py"
 eval_client_dst="${eval_workdir}/script/eval_policy_client_lingbotvla.py"
-if [ ! -f "$eval_client_dst" ]; then
-    if [ ! -f "$eval_client_src" ]; then
-        echo -e "\033[31mError: eval client source not found: ${eval_client_src}\033[0m"
-        exit 1
-    fi
-    echo -e "\033[36mCopying eval client -> ${eval_client_dst}\033[0m"
-    cp "$eval_client_src" "$eval_client_dst"
+if [ ! -f "$eval_client_src" ]; then
+    echo -e "\033[31mError: eval client source not found: ${eval_client_src}\033[0m"
+    exit 1
 fi
+echo -e "\033[36mSyncing eval client -> ${eval_client_dst}\033[0m"
+mkdir -p "$(dirname "$eval_client_dst")"
+cp -f "$eval_client_src" "$eval_client_dst"
 
 # ===== Ensure the deploy client helpers are present under RoboTwin/script/deploy =====
 # The eval client does `from script.deploy.websocket_client_policy import WebsocketClientPolicy`,
@@ -345,10 +404,10 @@ done
 # Both checks are idempotent: only act when the embedded path != current location.
 _eval_resolved="$(pwd -P)"   # physical path of this RoboTwin checkout (after cd)
 _rep_yml="assets/embodiments/aloha-agilex/curobo_left.yml"
-if [ -f "$_rep_yml" ] && ! grep -qF "${_eval_resolved}/assets" "$_rep_yml" 2>/dev/null; then
-    echo -e "\033[36mCurobo yml paths stale -> regenerating for ${_eval_resolved}\033[0m"
+if [ ! -f "$_rep_yml" ] || ! grep -qF "${_eval_resolved}/assets" "$_rep_yml" 2>/dev/null; then
+    echo -e "\033[36mCurobo yml paths missing or stale -> regenerating for ${_eval_resolved}\033[0m"
     ( source ${conda_sh} && conda activate ${sim_env} \
-      && python script/update_embodiment_config_path.py ) \
+      && python scripts/update_embodiment_config_path.py ) \
       || { echo -e "\033[31mError: curobo path regeneration failed\033[0m"; exit 1; }
 fi
 _env_site="$( source ${conda_sh} && conda activate ${sim_env} \
@@ -393,7 +452,7 @@ done
 launch_task() {
     local slot=$1
     local task_name=$2
-    local gpu_id=$(( slot % num_gpus ))
+    local gpu_id=$(( gpu_start + slot % num_gpus ))
     local port=$(( start_port + slot ))
 
     export CUDA_VISIBLE_DEVICES=${gpu_id}
@@ -427,11 +486,14 @@ launch_task() {
         --task_config ${task_config} \
         --train_config_name ${train_config_name} \
         --seed ${seed} \
+        --num_episodes ${num_episodes} \
         --policy_name ${policy_name} \
         --port ${port} \
         --robo_name ${robo_name} \
         --video_fps ${video_fps} \
         --eval_video_log ${enable_video} \
+        --save_trajectory ${save_trajectory} \
+        --episode_aligned ${episode_aligned} \
         --output_dir '${run_dir}/eval_results'" >> "$log_file" 2>&1 &
 
     local pid=$!
@@ -586,7 +648,7 @@ echo -e "\033[36mGenerating stats file: ${stats_file}\033[0m"
     echo "  Tasks: ${num_tasks}"
     echo "  Task Config: ${task_config}"
     echo "  Inference: ${num_gpus} GPU x ${num_per_gpu}/GPU = ${num_slots} slots"
-    echo "  Precision: use_bf16=${use_bf16}, use_fp32=${use_fp32}, use_compile=${use_compile}"
+    echo "  Precision: use_bf16=${use_bf16}, use_fp32=${use_fp32}, use_compile=${use_compile}, no_gs3d_at_inference=${no_gs3d_at_inference}"
     echo "  Result: ${completed} done, ${skipped} skipped"
     echo "============================================"
     echo ""

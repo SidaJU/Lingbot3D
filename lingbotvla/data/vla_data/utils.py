@@ -491,6 +491,8 @@ class FeatureTransform:
                 batch_dict[camera_key] = item[camera_key]
         if 'gaussian_depth_targets' in item:
             batch_dict['gaussian_depth_targets'] = item['gaussian_depth_targets']
+        if 'trajectory_points' in item:
+            batch_dict['trajectory_points'] = item['trajectory_points']
         # [SIDA--]
         if image_grid_thw is not None:
             batch_dict['image_grid_thw'] = image_grid_thw

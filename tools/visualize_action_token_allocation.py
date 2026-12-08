@@ -367,7 +367,7 @@ def main() -> None:
     original_forward = gp.GeometricTokenPool.forward
     capture: dict[str, object] = {}
 
-    def hooked_forward(self, patches, *, state=None, language=None):
+    def hooked_forward(self, patches, *, state=None, language=None, trajectory_points=None):
         batch, count, channels = patches.shape
         side = math.isqrt(count)
         dense = patches.transpose(1, 2).reshape(batch, channels, side, side)
@@ -402,6 +402,7 @@ def main() -> None:
                     if language is None
                     else language[0].detach().float().cpu().numpy(),
                     patches=patches[0].detach().float().cpu().numpy(),
+                    score_scale=self.score_scale,
                     pool_denominator=F.adaptive_avg_pool2d(
                         weights, (self.grid, self.grid)
                     )[0, 0]
@@ -410,7 +411,9 @@ def main() -> None:
                     .cpu()
                     .numpy(),
                 )
-        return original_forward(self, patches, state=state, language=language)
+        return original_forward(
+            self, patches, state=state, language=language, trajectory_points=trajectory_points,
+        )
 
     gp.GeometricTokenPool.forward = hooked_forward
     try:
@@ -556,7 +559,7 @@ def main() -> None:
         query = torch.tanh(state_query + language_query)
         score_dim = int(tensors[needed[0]].shape[0])
         reconstructed = (
-            (keys * query[None]).sum(-1) * (score_dim**-0.5)
+            (keys * query[None]).sum(-1) * capture["score_scale"]
         ).reshape(side, side).numpy()
     max_diff = float(np.abs(reconstructed - action_logits).max())
     if max_diff > 0.01:
@@ -617,7 +620,7 @@ def main() -> None:
         "RGB", (label_w + bar_w + 40, head + 3 * (bar_h + 34) + 20), (20, 20, 20)
     )
     draw = ImageDraw.Draw(query_img)
-    draw.text((8, 6), "Action query components (32-d projected vectors)", fill=(255, 255, 255))
+    draw.text((8, 6), f"Action query components ({score_dim}-d projected vectors)", fill=(255, 255, 255))
     all_query = np.concatenate([language_query_np, state_query_np, query_np])
     lo, hi = np.percentile(all_query, [2, 98])
     for idx, (name, vector) in enumerate(

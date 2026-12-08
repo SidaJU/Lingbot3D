@@ -222,6 +222,13 @@ class VLADataset(Dataset):
         ]
 
         # [SIDA++] add by SidaZhu for preserving per-frame RoboTwin K/T metadata
+        trajectory_root = getattr(dataset_config, "trajectory_metadata_root", None)
+        self.trajectory_index = None
+        if trajectory_root:
+            from ...models.vla.geometry.trajectory_metadata import TrajectorySidecarIndex
+
+            self.trajectory_index = TrajectorySidecarIndex(trajectory_root, repo_id, expected_episode_lengths)
+            self.feature_transform.feature_to_keep.add("trajectory_points")
         metadata_root = getattr(dataset_config, "camera_metadata_root", None)
         self.camera_metadata_index = None
         if metadata_root:
@@ -324,6 +331,10 @@ class VLADataset(Dataset):
 
     def getitem(self, idx):
         raw_item = self.check_lerobot_item(self.dataset[idx])
+        if self.trajectory_index is not None:
+            episode = int(torch.as_tensor(raw_item["episode_index"]).reshape(-1)[0].item())
+            frame = int(torch.as_tensor(raw_item["frame_index"]).reshape(-1)[0].item())
+            raw_item["trajectory_points"] = torch.from_numpy(self.trajectory_index.for_frame(episode, frame))
         # [SIDA++] add by SidaZhu for optional per-frame camera metadata
         if self.camera_metadata_index is not None:
             episode_index = int(torch.as_tensor(raw_item["episode_index"]).reshape(-1)[0].item())

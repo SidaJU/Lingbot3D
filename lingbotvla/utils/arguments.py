@@ -194,6 +194,9 @@ class DataArguments:
             )
         },
     )
+    trajectory_metadata_root: Optional[str] = field(
+        default=None, metadata={"help": "Root containing RoboTwin trajectory supervision sidecars."},
+    )
     depth_metadata_root: str = field(
         default=None,
         metadata={

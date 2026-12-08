@@ -238,6 +238,8 @@ class MyTrainingArguments(TrainingArguments):
         default="disabled",
         metadata={"help": "VGGT patch pooling: disabled (legacy), uniform, geometry, or action."},
     )
+    gaussian_token_score_dim: int = field(default=64, metadata={"help": "Gaussian patch scorer width."})
+    gaussian_trajectory_loss_weight: float = field(default=0.0, metadata={"help": "Weight of trajectory pooling KL."})
     gaussian_vggt_feature_dim: int = field(default=2048, metadata={"help": "VGGT feature width."})
     gaussian_vggt_freeze: bool = field(default=True, metadata={"help": "Freeze VGGT pretrained weights."})
     gaussian_vggt_use_lora: bool = field(
@@ -456,6 +458,8 @@ def main():
     )
 
     logger.info_rank0("Prepare model")
+    if args.train.gaussian_trajectory_loss_weight > 0 and not args.data.trajectory_metadata_root:
+        raise ValueError("Trajectory supervision requires --data.trajectory_metadata_root")
     config_kwargs = {**vars(args.model), **vars(args.train)}
     config_registry = get_config_registry()
 
@@ -938,6 +942,7 @@ def main():
             # objective; the raw value is the renderer loss before weighting.
             total_gaussian_render_loss = 0.0
             total_gaussian_render_loss_raw = 0.0
+            total_trajectory_loss = 0.0
             depth_targets, depth_preds = None, None
             future_depth_targets, future_depth_preds = None, None
             future_video_targets, future_video_preds = None, None
@@ -1037,6 +1042,8 @@ def main():
                     seq_wise_loss = seq_wise_loss / len(micro_batches)
                     router_z_loss = loss_log.get("router_z_loss", loss_log.get("moe_zloss/weighted", 0))
                     gaussian_render_loss = loss_log.get("gaussian_render_loss", 0.0)
+                    if args.train.gaussian_trajectory_loss_weight > 0:
+                        total_trajectory_loss += loss_log["gaussian_trajectory_loss"].item() / len(micro_batches)
                     gaussian_render_loss_raw = loss_log.get("gaussian_render_loss_raw", gaussian_render_loss)
                     avg_lang_length = micro_batch['lang_masks'].sum(dim=-1).float().mean()
 
@@ -1116,7 +1123,7 @@ def main():
                 grad_norm = grad_norm.full_tensor().item()
 
             # collect mean loss across data parallel group
-            total_loss, total_vla_loss, total_depth_loss, total_future_depth_loss, total_future_video_loss, total_seq_wise_loss, total_router_z_loss, total_gaussian_render_loss, total_gaussian_render_loss_raw, avg_lang_length, grad_norm = all_reduce((total_loss, total_vla_loss, total_depth_loss, total_future_depth_loss, total_future_video_loss, total_seq_wise_loss, total_router_z_loss, total_gaussian_render_loss, total_gaussian_render_loss_raw, avg_lang_length, grad_norm), group=get_parallel_state().fsdp_group)
+            total_loss, total_vla_loss, total_depth_loss, total_future_depth_loss, total_future_video_loss, total_seq_wise_loss, total_router_z_loss, total_gaussian_render_loss, total_gaussian_render_loss_raw, total_trajectory_loss, avg_lang_length, grad_norm = all_reduce((total_loss, total_vla_loss, total_depth_loss, total_future_depth_loss, total_future_video_loss, total_seq_wise_loss, total_router_z_loss, total_gaussian_render_loss, total_gaussian_render_loss_raw, total_trajectory_loss, avg_lang_length, grad_norm), group=get_parallel_state().fsdp_group)
             total_depth_loss = total_depth_loss / depth_loss_weight
             total_future_depth_loss = total_future_depth_loss / future_depth_loss_weight
             total_future_video_loss = total_future_video_loss / future_video_loss_weight
@@ -1171,6 +1178,8 @@ def main():
                 # RGB reconstruction term. Keep both weighted and raw forms.
                 writer.add_scalar("training/gaussian_render_loss", total_gaussian_render_loss, global_step)
                 writer.add_scalar("training/gaussian_render_loss_raw", total_gaussian_render_loss_raw, global_step)
+                if args.train.gaussian_trajectory_loss_weight > 0:
+                    writer.add_scalar("training/gaussian_trajectory_loss", total_trajectory_loss, global_step)
                 gaussian_loss_record = {
                     "step": global_step,
                     "epoch": epoch + 1,

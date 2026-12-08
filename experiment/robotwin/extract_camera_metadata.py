@@ -15,6 +15,7 @@ intrinsic and pose matrices used for each frame.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from pathlib import Path
 import json
 import fnmatch
@@ -64,7 +65,7 @@ def _read_matrix(group: h5py.Group, field_name: str, source: Path) -> np.ndarray
 
 
 def extract_episode(hdf5_path: str | Path, sidecar_path: str | Path, *, overwrite: bool = False,
-                    frame_indices: list[int] | None = None) -> Path:
+                    frame_indices: list[int] | None = None, raw_handle: h5py.File | None = None) -> Path:
     """Extract one raw RoboTwin HDF5 episode into ``*.camera.npz``."""
 
     source = Path(hdf5_path).expanduser()
@@ -77,7 +78,7 @@ def extract_episode(hdf5_path: str | Path, sidecar_path: str | Path, *, overwrit
     frame_counts: set[int] = set()
     cameras_found: list[str] = []
     image_sizes = {}
-    with h5py.File(source, "r") as handle:
+    with (h5py.File(source, "r") if raw_handle is None else nullcontext(raw_handle)) as handle:
         for canonical_name, candidates in CAMERA_CANDIDATES.items():
             group = _find_group(handle, candidates)
             if group is None:

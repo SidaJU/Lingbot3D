@@ -142,6 +142,23 @@ def _find_submodule(module: "nn.Module", name: str) -> Tuple["nn.Module", str]:
     return module, pieces[-1]
 
 
+def _expand_gaussian_token_scorer(name: str, tensor: "torch.Tensor", target_shape) -> "torch.Tensor":
+    prefix = ".gaussian_3d_adapter.token_pool."
+    if (
+        name.endswith(tuple(prefix + key for key in (
+            "patch_key.weight", "state_query.weight", "language_query.weight",
+        )))
+        and tensor.ndim == 2
+        and tensor.shape[0] == 32
+        and tuple(target_shape) == (64, tensor.shape[1])
+    ):
+        # New key channels receive gradients after their zero-initialized query
+        # channels learn. The original active channels and logits are unchanged.
+        extra = tensor if name.endswith("patch_key.weight") else torch.zeros_like(tensor)
+        return torch.cat((tensor, extra), dim=0)
+    return tensor
+
+
 def _dispatch_parameter(
     module: "nn.Module",
     name: str,
@@ -489,6 +506,8 @@ def load_model_weights(
             if name in buffer_dict:
                 buffer_dict[name] = tensor.clone()
             elif name in parameter_names:
+                if ".gaussian_3d_adapter.token_pool." in name:
+                    tensor = _expand_gaussian_token_scorer(name, tensor, model.get_parameter(name).shape)
                 if incremental_training:
                     try:
                         _dispatch_parameter(model, name, tensor, dtensor_factory)

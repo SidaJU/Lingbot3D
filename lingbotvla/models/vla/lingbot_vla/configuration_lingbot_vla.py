@@ -134,6 +134,8 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_vggt_feature_dim: int = 2048,
         gaussian_vggt_output_grid: int = 32,
         gaussian_token_allocation: str = "disabled",
+        gaussian_token_score_dim: int = 32,
+        gaussian_trajectory_loss_weight: float = 0.0,
         gaussian_vggt_freeze: bool = True,
         gaussian_vggt_use_lora: bool = True,
         gaussian_vggt_lora_rank: int = 8,
@@ -196,6 +198,14 @@ class LingbotVLAConfig(PretrainedConfig):
         self.gaussian_vggt_feature_dim = gaussian_vggt_feature_dim
         self.gaussian_vggt_output_grid = gaussian_vggt_output_grid
         self.gaussian_token_allocation = gaussian_token_allocation
+        self.gaussian_token_score_dim = gaussian_token_score_dim
+        self.gaussian_trajectory_loss_weight = gaussian_trajectory_loss_weight
+        if gaussian_token_score_dim not in (32, 64):
+            raise ValueError("Gaussian token scoring supports 32 or 64 dimensions")
+        if gaussian_trajectory_loss_weight < 0 or (
+            gaussian_trajectory_loss_weight > 0 and gaussian_token_allocation != "action"
+        ):
+            raise ValueError("Positive trajectory loss weight requires action token allocation")
         if gaussian_token_allocation != "disabled":
             if not enable_gaussian_3d:
                 raise ValueError("Gaussian token allocation requires enable_gaussian_3d")

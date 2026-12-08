@@ -13,17 +13,48 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 
+def trajectory_pooling_loss(geometry: Tensor, logits: Tensor, points: Tensor, grid: int) -> Tensor:
+    """Match each local distribution to geometry biased toward visible demo points."""
+    side = geometry.shape[-1]
+    axis = torch.arange(side, device=logits.device, dtype=torch.float32) + 0.5
+    y, x = torch.meshgrid(axis, axis, indexing="ij")
+    points = points.detach().to(device=logits.device, dtype=torch.float32)
+    xy = points[..., :2, None, None] * side
+    distance_sq = (x - xy[:, :, 0]).square() + (y - xy[:, :, 1]).square()
+    relevance = (points[..., 2, None, None] * (-0.5 * distance_sq / 1.25**2).exp()).amax(dim=1)
+
+    cells = torch.arange(grid, device=logits.device)
+    start = cells * side // grid
+    end = ((cells + 1) * side + grid - 1) // grid
+    offsets = torch.arange(math.ceil(side / grid) + 1, device=logits.device)
+    coord = start[:, None] + offsets
+    valid = coord < end[:, None]
+    size = offsets.numel()
+    indices = (coord[:, None, :, None] * side + coord[None, :, None, :]).reshape(grid**2, size**2)
+    mask = (valid[:, None, :, None] & valid[None, :, None, :]).reshape(grid**2, size**2)
+    indices = indices.clamp(max=side**2 - 1)
+
+    local_r = relevance.flatten(1)[:, indices].masked_fill(~mask, 0.0)
+    strength = local_r.amax(dim=-1)
+    weight = strength * (strength >= 0.15)
+    goal = (geometry.detach().flatten(1)[:, indices] + 2.0 * local_r).masked_fill(~mask, -1e9)
+    pred = logits.flatten(1)[:, indices].masked_fill(~mask, -1e9)
+    log_goal = goal.log_softmax(dim=-1)
+    kl = (log_goal.exp() * (log_goal - pred.log_softmax(dim=-1))).sum(dim=-1)
+    return (kl * weight).sum() / weight.sum().clamp_min(1.0)
+
+
 class GeometricTokenPool(nn.Module):
     """Reweight dense VGGT patches within each fixed spatial pooling cell."""
 
-    def __init__(self, feature_dim: int, state_dim: int, language_dim: int, grid: int) -> None:
+    def __init__(self, feature_dim: int, state_dim: int, language_dim: int, grid: int, score_dim: int = 32) -> None:
         super().__init__()
         self.grid = grid
-        score_dim = 32
         self.patch_key = nn.Linear(feature_dim, score_dim, bias=False)
         self.state_query = nn.Linear(state_dim, score_dim, bias=False)
         self.language_query = nn.Linear(language_dim, score_dim, bias=False)
-        self.score_scale = score_dim ** -0.5
+        # Preserve the Base2 score temperature when widening a trained scorer.
+        self.score_scale = 32 ** -0.5
 
     def forward(
         self,
@@ -31,7 +62,8 @@ class GeometricTokenPool(nn.Module):
         *,
         state: Tensor | None = None,
         language: Tensor | None = None,
-    ) -> Tensor:
+        trajectory_points: Tensor | None = None,
+    ) -> Tensor | tuple[Tensor, Tensor]:
         batch, count, channels = patches.shape
         side = math.isqrt(count)
         if side * side != count:
@@ -45,7 +77,8 @@ class GeometricTokenPool(nn.Module):
             neighbor_mean = F.avg_pool2d(geometry, 3, stride=1, padding=1, count_include_pad=False)
             contrast = (geometry - neighbor_mean).square().mean(dim=1, keepdim=True)
             strength = contrast / contrast.mean(dim=(2, 3), keepdim=True).clamp_min(1e-6)
-            logits = strength.clamp_max(4.0) / 2.0
+            geometry_logits = strength.clamp_max(4.0) / 2.0
+        logits = geometry_logits
 
         if state is not None and language is not None:
             dtype = self.patch_key.weight.dtype
@@ -60,7 +93,10 @@ class GeometricTokenPool(nn.Module):
         size = (self.grid, self.grid)
         pooled = F.adaptive_avg_pool2d(dense.float() * weights, size)
         pooled = pooled / F.adaptive_avg_pool2d(weights, size)
-        return pooled.flatten(2).transpose(1, 2).to(dtype=patches.dtype)
+        pooled = pooled.flatten(2).transpose(1, 2).to(dtype=patches.dtype)
+        if trajectory_points is not None:
+            return pooled, trajectory_pooling_loss(geometry_logits, logits, trajectory_points, self.grid)
+        return pooled
 
 
 class Gaussian3DPrefixAdapter(nn.Module):
@@ -78,6 +114,7 @@ class Gaussian3DPrefixAdapter(nn.Module):
         allocation: str = "disabled",
         state_dim: int = 0,
         output_grid: int = 16,
+        score_dim: int = 32,
     ) -> None:
         super().__init__()
         # Keep legacy constructor arguments for checkpoint/config compatibility.
@@ -91,7 +128,7 @@ class Gaussian3DPrefixAdapter(nn.Module):
         # common parameters are initialized in the same order.
         self.token_pool = None
         if allocation != "disabled":
-            self.token_pool = GeometricTokenPool(self.feature_dim, state_dim, int(llm_dim), output_grid)
+            self.token_pool = GeometricTokenPool(self.feature_dim, state_dim, int(llm_dim), output_grid, score_dim)
             if allocation != "action":
                 self.token_pool.requires_grad_(False)
 
@@ -103,7 +140,8 @@ class Gaussian3DPrefixAdapter(nn.Module):
         state: Tensor | None = None,
         language_embeddings: Tensor | None = None,
         language_mask: Tensor | None = None,
-    ) -> Tensor:
+        trajectory_points: Tensor | None = None,
+    ) -> Tensor | tuple[Tensor, Tensor]:
         """Project the fixed grid, optionally pooling dense patches first."""
         del key_padding_mask
         if view_features.ndim == 4:
@@ -134,5 +172,8 @@ class Gaussian3DPrefixAdapter(nn.Module):
             mask = language_mask.to(torch.bool).unsqueeze(-1)
             language = language_embeddings.float().masked_fill(~mask, 0.0).sum(dim=1)
             language = language / mask.sum(dim=1).clamp_min(1)
-            features = self.token_pool(features, state=state, language=language)
+            features = self.token_pool(features, state=state, language=language, trajectory_points=trajectory_points)
+            if trajectory_points is not None:
+                features, trajectory_loss = features
+                return self.to_llm(features.to(dtype=self.to_llm.weight.dtype)), trajectory_loss
         return self.to_llm(features.to(dtype=self.to_llm.weight.dtype))

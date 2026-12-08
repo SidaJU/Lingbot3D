@@ -290,3 +290,64 @@ done
 Stop everything with `Ctrl-C` (the launcher traps it and kills all child processes), or kill
 the launcher plus any lingering `deploy.lingbot_vla_v2_policy` / `eval_policy_client_lingbotvla.py`
 processes.
+
+## Base2 trajectory supervision
+
+The Base2 action scorer uses 64 channels for new training. The scorer keeps
+the original 32-channel temperature so that widening a Base2 Hugging Face
+checkpoint preserves its initial scores. Start a new run using
+`--model.model_path` with the old `hf_ckpt`. Optimizer and dataloader
+checkpoint state can be resumed from a run with matching scorer width and data.
+
+The exporter reads demonstrator end-effector pose and gripper state from
+RoboTwin HDF5, uses the existing camera episode map and checks alignment
+against the LeRobot states. It saves five short-horizon TCP projections per
+hand in the current top view. Out-of-image points, inactive hands and
+unverified frames have zero confidence. These are weak motion labels.
+The exporter can read the original ZIP archives when extracted HDF5 is absent.
+Some full-list camera manifests follow raw-file order. The aligned camera
+output verifies complete joint-state sequences to recover the actual LeRobot
+episode order and saves repaired calibration separately from the source.
+
+On 4D, run from the Base2 checkout with the Lingbot3D Python environment:
+
+```bash
+main=/PP/zhicheng/slfan/project03/SIDAZHU/Lingbot3D
+targets="$PWD/data/trajectory_sidecars"
+aligned_cameras="$PWD/data/trajectory_aligned_cameras"
+full_list="$main/data/training_data/robotwin2_full.txt"
+
+python experiment/robotwin/export_trajectory_targets.py \
+  --train-list "$full_list" \
+  --dataset-root "$main/data/datasets" \
+  --camera-root "$main/data/camera_sidecars" \
+  --archive-root "$main/data/robotwin2_full" \
+  --aligned-camera-root "$aligned_cameras" \
+  --output-root "$targets"
+
+# Resolve the full list's repository-relative dataset paths in the Base2 checkout.
+mkdir -p runs
+sed "s|^robotwin \./data/|robotwin $main/data/|" "$full_list" > runs/robotwin2_full_absolute.txt
+```
+
+Use the same model and feature configuration as the original Base2 checkpoint.
+Append the following flags to the normal training launcher. Use an independent
+output directory per run, and set the step budget for the continuation:
+
+```bash
+--model.model_path "$PWD/runs/robotwin_3dbase2_action_alloc_19000/checkpoints/global_step_19000/hf_ckpt" \
+--data.train_path "$PWD/runs/robotwin2_full_absolute.txt" \
+--data.camera_metadata_root "$aligned_cameras" \
+--data.trajectory_metadata_root "$targets" \
+--data.depth_metadata_root "" \
+--train.gaussian_use_offline_depth_target false \
+--train.gaussian_token_allocation action \
+--train.gaussian_token_score_dim 64 \
+--train.gaussian_trajectory_loss_weight 0.1 \
+--train.gaussian_stage1_steps 0
+```
+
+The example disables offline-depth sidecars for the full-data runs because
+they currently cover only part of the list. Use the same settings in both
+arms of the comparison, with trajectory loss weight 0 for the control.
+TensorBoard reports the weighted KL as `training/gaussian_trajectory_loss`.

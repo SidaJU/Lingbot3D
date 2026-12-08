@@ -525,6 +525,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 image_size=int(getattr(self.config, "gaussian_vggt_image_size", 518)),
                 feature_dim=int(getattr(self.config, "gaussian_vggt_feature_dim", 2048)),
                 output_grid=int(getattr(self.config, "gaussian_vggt_output_grid", 32)),
+                score_dim=self.config.gaussian_token_score_dim,
                 freeze=bool(getattr(self.config, "gaussian_vggt_freeze", True)),
                 use_depth=bool(getattr(self.config, "gaussian_use_vggt_depth_target", True)),
                 use_lora=bool(getattr(self.config, "gaussian_vggt_use_lora", True)),
@@ -619,6 +620,7 @@ class FlowMatchingV2(FlowMatchingV1):
         image_grid_thw=None,
         gaussian_rgb_images=None,
         gaussian_state=None,
+        trajectory_points=None,
     ):
         if image_grid_thw is None:
             raise ValueError("LingbotVlaV2Policy requires image_grid_thw from the Qwen3-VL image processor.")
@@ -697,6 +699,7 @@ class FlowMatchingV2(FlowMatchingV1):
 
         # [SIDA++] add by SidaZhu for single-step 3D prefix token generation
         gaussian_3d_tokens = None
+        trajectory_loss = None
         if self.enable_gaussian_3d:
             if self.gaussian_3d_adapter is None or self.gaussian_vggt is None:
                 raise RuntimeError("Gaussian 3D is enabled but VGGT/adapter was not initialized")
@@ -721,7 +724,11 @@ class FlowMatchingV2(FlowMatchingV1):
                 state=gaussian_state,
                 language_embeddings=lang_emb,
                 language_mask=lang_masks,
-            ).to(dtype=embed_dtype)
+                trajectory_points=trajectory_points,
+            )
+            if trajectory_points is not None:
+                gaussian_3d_tokens, trajectory_loss = gaussian_3d_tokens
+            gaussian_3d_tokens = gaussian_3d_tokens.to(dtype=embed_dtype)
         # [SIDA--]
 
         if (self.use_depth_align or self.enable_gaussian_3d) and self.align_type == "query":
@@ -898,7 +905,7 @@ class FlowMatchingV2(FlowMatchingV1):
             full_visual_pos_masks,
             filtered_deepstack,
         )
-        return result
+        return (*result, trajectory_loss) if trajectory_points is not None else result
 
     def _build_full_position_ids(self, prefix_position_ids, prefix_pad_masks, suffix_pad_masks):
         valid_prefix_pos = prefix_position_ids.masked_fill(~prefix_pad_masks.unsqueeze(0), 0)
@@ -1379,6 +1386,7 @@ class FlowMatchingV2(FlowMatchingV1):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        trajectory_points=None,
     ) -> Tensor:
         dtype = state.dtype
         device = state.device
@@ -1391,14 +1399,10 @@ class FlowMatchingV2(FlowMatchingV1):
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
-        (
-            prefix_embs,
-            prefix_pad_masks,
-            prefix_att_masks,
-            prefix_position_ids,
-            visual_pos_masks,
-            deepstack_visual_embeds,
-        ) = self.embed_prefix(
+        weight = self.config.gaussian_trajectory_loss_weight
+        if weight > 0 and self.training and trajectory_points is None:
+            raise ValueError("Training with trajectory loss requires a batch of trajectory points")
+        prefix = self.embed_prefix(
             images,
             img_masks,
             lang_tokens,
@@ -1406,7 +1410,17 @@ class FlowMatchingV2(FlowMatchingV1):
             image_grid_thw=image_grid_thw,
             gaussian_rgb_images=render_target_images,
             gaussian_state=state,
+            trajectory_points=trajectory_points if weight > 0 else None,
         )
+        trajectory_loss = prefix[6] * weight if len(prefix) == 7 else 0.0
+        (
+            prefix_embs,
+            prefix_pad_masks,
+            prefix_att_masks,
+            prefix_position_ids,
+            visual_pos_masks,
+            deepstack_visual_embeds,
+        ) = prefix[:6]
         time_embs, suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(
             state, x_t, time
         )
@@ -1537,7 +1551,7 @@ class FlowMatchingV2(FlowMatchingV1):
             moe_metrics.update(align_metrics)
         if not getattr(self, "_gaussian_action_loss_enabled", True):
             losses = losses * 0.0
-        return losses, loss_depth, loss_future_depth, loss_future_video, loss_gaussian, depth_preds, seq_wise_loss, router_z_loss, moe_metrics, future_depth_preds, future_video_preds, current_video_preds
+        return losses, loss_depth, loss_future_depth, loss_future_video, loss_gaussian, depth_preds, seq_wise_loss, router_z_loss, moe_metrics, future_depth_preds, future_video_preds, current_video_preds, trajectory_loss
 
     def sample_actions(
         self,
@@ -1888,6 +1902,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
         camera_extrinsics=None,
         render_target_images=None,
         gaussian_depth_targets=None,
+        trajectory_points=None,
         **kwargs
     ) -> tuple[Tensor, dict[str, Tensor]]:
         loss_dict = {}
@@ -1907,6 +1922,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
             future_depth_preds,
             future_video_preds,
             current_video_preds,
+            trajectory_loss,
         ) = self.model.forward(
             images,
             img_masks,
@@ -1927,6 +1943,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
             camera_extrinsics=camera_extrinsics,
             render_target_images=render_target_images,
             gaussian_depth_targets=gaussian_depth_targets,
+            trajectory_points=trajectory_points,
         )
 
         if joint_mask is not None:
@@ -1952,9 +1969,12 @@ class LingbotVlaV2Policy(PreTrainedModel):
             + loss_gaussian
             + seq_wise_loss
             + router_z_loss
+            + trajectory_loss
         )
         loss_dict["router_z_loss"] = router_z_loss.detach() if torch.is_tensor(router_z_loss) else router_z_loss
         loss_dict["gaussian_render_loss"] = loss_gaussian.detach()
+        if torch.is_tensor(trajectory_loss):
+            loss_dict["gaussian_trajectory_loss"] = trajectory_loss.detach()
         if moe_metrics:
             loss_dict.update(moe_metrics)
         return total_loss, loss_vla, loss_depth, loss_future_depth, loss_future_video, seq_wise_loss, loss_dict, depth_preds, future_depth_preds, future_video_preds, current_video_preds

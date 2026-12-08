@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Export Base2 action-aware geometric token-allocation maps.
 
-The script runs one real policy forward with a temporary hook on
+The script runs one policy forward with a temporary hook on
 ``GeometricTokenPool`` and writes:
 
 * raw per-patch weights and the state/language inputs used by the scorer;
 * a side-by-side figure of input RGB, geometry weights, action weights,
   combined weights, and the combined overlay;
 * a figure separating geometry / action / combined logits;
+* a signed map of normalized patch-weight changes and a window redistribution map,
+  with the full window probabilities and a JSON summary;
 * internal ``keys``, ``language_query``, ``state_query`` and ``query`` maps.
 
 The internal tensors are recomputed from the exported checkpoint weights and
@@ -24,7 +26,9 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import cv2
@@ -57,6 +61,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--episode", type=int, default=0)
     parser.add_argument("--frame-index", type=int, default=0)
     parser.add_argument("--state-index", type=int, default=0)
+    parser.add_argument("--robotwin-root", type=Path, help="RoboTwin checkout with evaluation assets")
+    parser.add_argument(
+        "--contact-pixel", type=float, nargs=2, metavar=("X", "Y"),
+        help="Mark a contact point in input-frame pixels, overriding the demo_clean initial grasp point",
+    )
     parser.add_argument("--gpu", type=str, default="0")
     parser.add_argument("--use-bf16", action="store_true")
     parser.add_argument("--robot-name", type=str, default="robotwin")
@@ -82,6 +91,232 @@ def nearest_heatmap(array: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     return cv2.resize(array, size, interpolation=cv2.INTER_NEAREST)
 
 
+def compute_window_weights(
+    geometry_logits: np.ndarray, action_logits: np.ndarray, grid: int
+) -> dict[str, np.ndarray]:
+    """Apply the same window boundaries and normalization as adaptive avg pooling."""
+    full_logits = geometry_logits + action_logits
+    height, width = geometry_logits.shape
+    window_shape = (grid, grid)
+    rows = np.arange(grid)
+    y_starts, x_starts = rows * height // grid, rows * width // grid
+    y_ends = ((rows + 1) * height + grid - 1) // grid
+    x_ends = ((rows + 1) * width + grid - 1) // grid
+    max_h = int((y_ends - y_starts).max())
+    max_w = int((x_ends - x_starts).max())
+    bounds = np.empty((*window_shape, 4), dtype=np.int32)
+    geometry_mass = np.zeros((height, width), dtype=np.float64)
+    full_mass = np.zeros_like(geometry_mass)
+    window_tv = np.empty(window_shape, dtype=np.float64)
+    # Pad shorter windows with zeros. Bounds locate the valid entries.
+    geometry_weights = np.zeros((*window_shape, max_h, max_w), dtype=np.float64)
+    full_weights = np.zeros_like(geometry_weights)
+
+    def softmax(logits: np.ndarray) -> np.ndarray:
+        weights = np.exp(logits.astype(np.float64) - logits.max())
+        return weights / weights.sum()
+
+    for row, col in np.ndindex(window_shape):
+        y0, y1 = y_starts[row], y_ends[row]
+        x0, x1 = x_starts[col], x_ends[col]
+        region = np.s_[y0:y1, x0:x1]
+        geometry = softmax(geometry_logits[region])
+        full = softmax(full_logits[region])
+        bounds[row, col] = (y0, y1, x0, x1)
+        geometry_weights[row, col, :y1 - y0, :x1 - x0] = geometry
+        full_weights[row, col, :y1 - y0, :x1 - x0] = full
+        geometry_mass[region] += geometry
+        full_mass[region] += full
+        window_tv[row, col] = 0.5 * np.abs(full - geometry).sum()
+
+    return {
+        "window_bounds_y0_y1_x0_x1": bounds,
+        "window_geometry_probs": geometry_weights,
+        "window_full_probs": full_weights,
+        "patch_geometry_mass": geometry_mass,
+        "patch_full_mass": full_mass,
+        "patch_mass_delta": full_mass - geometry_mass,
+        "window_total_variation": window_tv,
+    }
+
+
+def initial_laptop_grasp_pixel(
+    root: Path, meta: dict, width: int, height: int
+) -> tuple[float, float]:
+    """Project RoboTwin's demo_clean contact point 0 at the initial hinge angle."""
+    import yaml
+    from scipy.spatial.transform import Rotation
+
+    def read_yaml(path: Path) -> dict:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    task_config = root / "task_config"
+    demo = read_yaml(task_config / "demo_clean.yml")
+    if demo["domain_randomization"]["random_head_camera_dis"] != 0 or len(demo["embodiment"]) != 1:
+        raise ValueError("Automatic grasp projection requires a fixed head camera")
+    embodiment = read_yaml(task_config / "_embodiment_config.yml")[demo["embodiment"][0]]
+    cameras = read_yaml(root / embodiment["file_path"] / "config.yml")["static_camera_list"]
+    camera = next(item for item in cameras if item["name"] == "head_camera")
+    intrinsics = read_yaml(task_config / "_camera_config.yml")[demo["camera"]["head_camera_type"]]
+
+    asset_root = root / "assets/objects/015_laptop"
+    model_id = int(meta["episode_info"]["info"]["{A}"].rsplit("/base", 1)[1])
+    variants = sorted(
+        (path for path in asset_root.iterdir() if path.is_dir() and path.name.isdecimal()),
+        key=lambda path: int(path.name),
+    )
+    asset = variants[model_id]
+    model = json.loads((asset / "model_data.json").read_text(encoding="utf-8"))
+    scale = float(model["scale"])
+    target = model["contact_points"][0]
+    point = scale * np.asarray(target["matrix"], dtype=float)[:3, 3]
+    link = target["base"]
+    joints = {
+        joint.find("child").attrib["link"]: joint
+        for joint in ET.parse(asset / "mobility.urdf").findall("joint")
+    }
+    while link in joints:
+        joint = joints[link]
+        origin = joint.find("origin")
+        offset = {} if origin is None else origin.attrib
+        if joint.attrib["type"] == "revolute":
+            limit = joint.find("limit").attrib
+            lo, hi = float(limit["lower"]), float(limit["upper"])
+            axis = np.fromstring(joint.find("axis").attrib["xyz"], sep=" ")
+            angle = lo + 0.2 * (hi - lo)
+            point = Rotation.from_rotvec(angle * axis / np.linalg.norm(axis)).apply(point)
+        elif joint.attrib["type"] != "fixed":
+            raise ValueError(f"Unsupported laptop joint {joint.attrib['type']}")
+        point = Rotation.from_euler("xyz", np.fromstring(offset.get("rpy", "0 0 0"), sep=" ")).apply(point)
+        point += scale * np.fromstring(offset.get("xyz", "0 0 0"), sep=" ")
+        link = joint.find("parent").attrib["link"]
+
+    pose = meta["initial_progress"]["object_poses"]["laptop"]
+    xyz, quat = (np.fromstring(value, sep=",") for value in re.findall(r"\[([^\]]+)\]", pose))
+    world = Rotation.from_quat(quat[[1, 2, 3, 0]]).apply(point) + xyz
+    relative = world - np.asarray(camera["position"])
+    forward = np.asarray(camera["forward"], dtype=float)
+    left = np.asarray(camera["left"], dtype=float)
+    forward /= np.linalg.norm(forward)
+    left /= np.linalg.norm(left)
+    up = np.cross(forward, left)
+    depth = relative @ forward
+    if depth <= 0:
+        raise ValueError("Grasp point is behind the camera")
+    native_w, native_h = intrinsics["w"], intrinsics["h"]
+    focal = 0.5 * native_h / np.tan(0.5 * np.deg2rad(intrinsics["fovy"]))
+    x = (native_w / 2 - focal * (relative @ left) / depth) * width / native_w
+    y = (native_h / 2 - focal * (relative @ up) / depth) * height / native_h
+    return float(x), float(y)
+
+
+def get_contact_marker(
+    args: argparse.Namespace, eval_root: Path, meta: dict, width: int, height: int,
+) -> tuple[tuple[float, float] | None, str | None]:
+    if args.contact_pixel is not None:
+        x, y = args.contact_pixel
+        if not (0 <= x < width and 0 <= y < height):
+            raise ValueError("--contact-pixel must be inside the input frame")
+        return (x, y), "manual"
+    if args.frame_index != 0 or args.state_index != 0:
+        return None, None
+
+    stats_path = eval_root / "stats.txt"
+    if not stats_path.is_file():
+        return None, None
+    stats = stats_path.read_text(encoding="utf-8")
+    if "Task Config: demo_clean" not in {line.strip() for line in stats.splitlines()}:
+        return None, None
+    roots = [args.robotwin_root.expanduser().resolve()] if args.robotwin_root is not None else [
+        PROJECT_ROOT / "third_party/RoboTwin",
+        PROJECT_ROOT.parent / "Lingbot3D/third_party/RoboTwin",
+    ]
+    root = next((path for path in roots if path.is_dir()), None)
+    if root is None:
+        print("RoboTwin assets unavailable. The weight map will omit the grasp marker.", file=sys.stderr)
+        return None, None
+    try:
+        x, y = initial_laptop_grasp_pixel(root, meta, width, height)
+        if not (0 <= x < width and 0 <= y < height):
+            raise ValueError("Projected grasp point is outside the input frame")
+    except (OSError, KeyError, ValueError, IndexError, StopIteration, ET.ParseError) as exc:
+        print(f"Could not project the initial grasp point: {exc}", file=sys.stderr)
+        return None, None
+    return (x, y), "robotwin_initial_grasp"
+
+
+def export_window_weight_report(
+    out: Path, stem: str, frame_rgb: np.ndarray, maps: dict[str, np.ndarray],
+    meta: dict, frame_index: int, state_index: int,
+    contact_pixel: tuple[float, float] | None, contact_source: str | None,
+) -> None:
+    from matplotlib.figure import Figure
+
+    height, width = frame_rgb.shape[:2]
+    delta = maps["patch_mass_delta"]
+    window_tv = maps["window_total_variation"]
+    delta_limit = max(float(np.percentile(np.abs(delta), 98)), 1e-6)
+    tv_limit = max(0.1, math.ceil(float(window_tv.max()) * 10) / 10)
+    extent = (0, width, height, 0)
+    fig = Figure(figsize=(12, 3.5), layout="constrained")
+    rgb_ax, delta_ax, tv_ax = fig.subplots(1, 3)
+    rgb_ax.imshow(frame_rgb, extent=extent)
+    rgb_ax.set_title(f"Input top view | seed {meta['seed']}")
+    delta_ax.set_title("Patch contribution change\nfull minus geometry only")
+    im = delta_ax.imshow(
+        delta, extent=extent, interpolation="nearest", cmap="RdBu_r", vmin=-delta_limit, vmax=delta_limit,
+    )
+    fig.colorbar(im, ax=delta_ax, shrink=0.75, extend="both").set_label("Change in summed window weights")
+    tv_ax.set_title("Weight moved within each output window")
+    im = tv_ax.imshow(
+        window_tv, extent=extent, interpolation="nearest", cmap="magma", vmin=0, vmax=tv_limit,
+    )
+    fig.colorbar(im, ax=tv_ax, shrink=0.75).set_label("Total variation distance")
+    if contact_pixel is not None:
+        label = "Initial grasp point" if contact_source == "robotwin_initial_grasp" else "Marked contact point"
+        rgb_ax.scatter(*contact_pixel, s=85, facecolors="none", edgecolors="black", linewidths=1.4, label=label)
+        delta_ax.scatter(*contact_pixel, s=85, facecolors="none", edgecolors="gold", linewidths=1.4)
+        rgb_ax.legend(loc="lower left", fontsize=8)
+    for ax in (rgb_ax, delta_ax, tv_ax):
+        ax.set_axis_off()
+    fig.savefig(out / f"token_allocation_window_weight_change_{stem}.png", dpi=145)
+
+    summary = {
+        "seed": meta["seed"],
+        "episode_id": meta["episode_id"],
+        "instruction": meta["instruction"],
+        "frame_index": frame_index,
+        "state_index": state_index,
+        "image_hw": [height, width],
+        "patch_grid_hw": list(delta.shape),
+        "output_grid_hw": list(window_tv.shape),
+        "mean_window_total_variation": float(window_tv.mean()),
+        "median_window_total_variation": float(np.median(window_tv)),
+        "p95_window_total_variation": float(np.percentile(window_tv, 95)),
+        "max_window_total_variation": float(window_tv.max()),
+        "windows_over_0_05_total_variation": int((window_tv > 0.05).sum()),
+        "windows_over_0_10_total_variation": int((window_tv > 0.10).sum()),
+        "plot_patch_delta_limit": delta_limit,
+        "plot_window_total_variation_limit": tv_limit,
+        "contact_pixel_xy": contact_pixel,
+        "contact_source": contact_source,
+    }
+    if contact_pixel is not None:
+        rows, cols = np.indices(delta.shape)
+        px, py = contact_pixel
+        distance = np.hypot((cols + 0.5) - px * delta.shape[1] / width, (rows + 0.5) - py * delta.shape[0] / height)
+        roi = distance <= 1.5
+        summary["contact_roi"] = {
+            "radius_patches": 1.5,
+            "patch_count": int(roi.sum()),
+            "geometry_mass": float(maps["patch_geometry_mass"][roi].sum()),
+            "full_mass": float(maps["patch_full_mass"][roi].sum()),
+            "mass_delta": float(delta[roi].sum()),
+        }
+    path = out / f"token_allocation_window_weight_summary_{stem}.json"
+    path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def main() -> None:
     args = parse_args()
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", args.gpu)
@@ -97,18 +332,20 @@ def main() -> None:
     out = args.output_dir.expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    stem = f"episode{args.episode:03d}"
+    episode_stem = f"episode{args.episode:03d}"
+    stem = episode_stem
+    if args.frame_index or args.state_index:
+        stem = f"{episode_stem}_frame{args.frame_index:04d}_state{args.state_index:03d}"
     traj_dir = eval_root / "eval_results" / "open_laptop" / "trajectories"
-    meta_path = traj_dir / f"{stem}_seed{100000 + args.episode}.json"
-    npz_path = traj_dir / f"{stem}_seed{100000 + args.episode}.npz"
+    meta_path = traj_dir / f"{episode_stem}_seed{100000 + args.episode}.json"
+    npz_path = traj_dir / f"{episode_stem}_seed{100000 + args.episode}.npz"
     video_path = eval_root / "eval_results" / "open_laptop" / f"episode{args.episode}_failure.mp4"
     if not meta_path.is_file() or not npz_path.is_file() or not video_path.is_file():
-        candidates = sorted(traj_dir.glob(f"{stem}_seed*.json"))
+        candidates = sorted(traj_dir.glob(f"{episode_stem}_seed*.json"))
         if not candidates:
-            raise FileNotFoundError(f"No trajectory JSON found for {stem} in {traj_dir}")
+            raise FileNotFoundError(f"No trajectory JSON found for {episode_stem} in {traj_dir}")
         meta_path = candidates[0]
-        seed_tag = meta_path.stem[len(stem) :]
-        npz_path = traj_dir / f"{stem}{seed_tag}.npz"
+        npz_path = meta_path.with_suffix(".npz")
         video_path = eval_root / "eval_results" / "open_laptop" / f"episode{args.episode}_success.mp4"
         if not video_path.is_file():
             video_path = eval_root / "eval_results" / "open_laptop" / f"episode{args.episode}_failure.mp4"
@@ -206,6 +443,10 @@ def main() -> None:
     geometry_weights = np.exp(geometry_logits)
     action_weights = np.exp(action_logits)
     combined_weights = np.exp(logits)
+    h, w = frame_rgb.shape[:2]
+    grid = int(capture["pool_denominator"].shape[0])
+    window_maps = compute_window_weights(geometry_logits, action_logits, grid)
+    contact_pixel, contact_source = get_contact_marker(args, eval_root, meta, w, h)
 
     np.savez_compressed(
         out / f"token_allocation_weights_{stem}.npz",
@@ -220,9 +461,13 @@ def main() -> None:
         language=np.asarray(capture["language"], dtype=np.float32),
         pool_denominator=np.asarray(capture["pool_denominator"], dtype=np.float32),
         patches=np.asarray(capture["patches"], dtype=np.float32),
+        **window_maps,
+    )
+    export_window_weight_report(
+        out, stem, frame_rgb, window_maps, meta,
+        args.frame_index, args.state_index, contact_pixel, contact_source,
     )
 
-    h, w = frame_rgb.shape[:2]
     size = (w, h)
     combined_overlay = (
         0.55 * frame_rgb.astype(np.float32)

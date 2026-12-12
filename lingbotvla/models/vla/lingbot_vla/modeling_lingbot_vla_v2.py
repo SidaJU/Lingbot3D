@@ -50,6 +50,9 @@ from lingbotvla.models.vla.geometry import (
     compute_edge_smooth_loss,
     compute_gaussian_depth_loss,
     compute_gaussian_regularization,
+    compute_local_opacity_floor_loss,
+    compute_scale_overflow_penalty,
+    compute_sh_reg,
     compute_rgb_render_loss,
     VGGTFeatureEncoder,
 )
@@ -556,6 +559,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 stop_grad_geometry_for_appearance=bool(
                     getattr(self.config, "gaussian_stop_grad_geometry_for_appearance", True)
                 ),
+                scale_max=float(getattr(self.config, "gaussian_scale_max", 10.0)),
             )
             self.gaussian_renderer = DifferentiableGaussianRenderer(
                 render_size=int(getattr(self.config, "gaussian_render_size", 224)),
@@ -1033,9 +1037,25 @@ class FlowMatchingV2(FlowMatchingV1):
         weight = float(getattr(self.config, "gaussian_render_loss_weight", 0.0))
         depth_weight = float(getattr(self.config, "gaussian_depth_loss_weight", 0.0))
         zero = hidden_states.new_zeros(())
+        scale_reg_weight = float(getattr(self.config, "gaussian_scale_reg_weight", 0.001))
+        opacity_reg_weight = float(getattr(self.config, "gaussian_opacity_reg_weight", 0.01))
+        scale_overflow_weight = float(getattr(self.config, "gaussian_scale_overflow_weight", 0.0))
+        opacity_floor_weight = float(getattr(self.config, "gaussian_opacity_floor_weight", 0.0))
+        sh_reg_weight = float(getattr(self.config, "gaussian_sh_reg_weight", 0.0))
+        aux_weights = (
+            scale_reg_weight,
+            opacity_reg_weight,
+            scale_overflow_weight,
+            opacity_floor_weight,
+            sh_reg_weight,
+        )
         render_enabled = weight > 0.0 or depth_weight > 0.0
-        if not self.enable_gaussian_3d or (not render_enabled and contact_normal_target is None):
-            return zero, {}, zero
+        if not self.enable_gaussian_3d or (
+            not render_enabled
+            and contact_normal_target is None
+            and not any(w > 0.0 for w in aux_weights)
+        ):
+            return zero, {}, zero, zero
         if camera_intrinsics is None or camera_extrinsics is None or render_target_images is None:
             raise ValueError(
                 "Gaussian RGB loss requires camera_intrinsics, camera_extrinsics, and render_target_images"
@@ -1114,7 +1134,7 @@ class FlowMatchingV2(FlowMatchingV1):
             normal_term = self.config.contact_geometry_normal_weight * normal_loss
             normal_metrics["contact_geometry/normal_loss"] = normal_loss.detach()
         if not render_enabled:
-            return zero, normal_metrics, normal_term
+            return zero, normal_metrics, normal_term, zero
 
         lpips_fn = self._gaussian_lpips_holder[0] if self._gaussian_lpips_holder else None
         lpips_weight = float(getattr(self.config, "gaussian_lpips_weight", 0.0))
@@ -1163,16 +1183,37 @@ class FlowMatchingV2(FlowMatchingV1):
         # Depth is a separate GaussianDream supervision term.
         depth_term = render_loss.new_zeros(())
 
-        # GaussianDream helper also adds scale/opacity regularization and
-        # edge-aware depth smoothness before the outer render loss weight.
-        reg_loss = compute_gaussian_regularization(
+        # Gaussian regularizers are added directly to total_loss below instead
+        # of being hidden inside the tiny stage-2 render multiplier. Keeping
+        # them outside prevents their actual coefficients from collapsing to
+        # ~1e-7 via render_weight * current_frame_weight.
+        base_reg_loss = compute_gaussian_regularization(
             gaussian_params.scales,
             gaussian_params.opacities,
-            lambda_scale=float(getattr(self.config, "gaussian_scale_reg_weight", 0.001)),
-            lambda_opacity=float(getattr(self.config, "gaussian_opacity_reg_weight", 0.01)),
+            lambda_scale=scale_reg_weight,
+            lambda_opacity=opacity_reg_weight,
         )
-        metrics["gaussian_render/reg_loss"] = reg_loss.detach()
-        render_loss = render_loss + reg_loss
+        scales_pre_clamp = getattr(gaussian_params, "scales_pre_clamp", None)
+        if scales_pre_clamp is None:
+            scales_pre_clamp = gaussian_params.scales
+        scale_overflow_loss = compute_scale_overflow_penalty(
+            scales_pre_clamp,
+            max_scale=float(getattr(self.config, "gaussian_scale_max", 10.0)),
+            weight=scale_overflow_weight,
+        )
+        opacity_floor_loss = compute_local_opacity_floor_loss(
+            gaussian_params.opacities,
+            threshold=float(getattr(self.config, "gaussian_opacity_floor_threshold", 0.05)),
+            block_size=int(getattr(self.config, "gaussian_opacity_floor_block_size", 8)),
+            weight=opacity_floor_weight,
+        )
+        sh_reg_loss = compute_sh_reg(gaussian_params.sh, weight=sh_reg_weight)
+        aux_loss = base_reg_loss + scale_overflow_loss + opacity_floor_loss + sh_reg_loss
+        metrics["gaussian_render/reg_loss"] = base_reg_loss.detach()
+        metrics["gaussian_render/scale_overflow_loss"] = scale_overflow_loss.detach()
+        metrics["gaussian_render/opacity_floor_loss"] = opacity_floor_loss.detach()
+        metrics["gaussian_render/sh_reg_loss"] = sh_reg_loss.detach()
+        metrics["gaussian_render/aux_loss"] = aux_loss.detach()
 
         edge_weight = float(getattr(self.config, "gaussian_edge_smooth_weight", 0.01))
         depth_map = getattr(gaussian_params, "depth_map", None)
@@ -1383,7 +1424,7 @@ class FlowMatchingV2(FlowMatchingV1):
         #   current_frame_weight * (render_weight * render + depth_weight * depth).
         current_frame_weight = float(getattr(self.config, "gaussian_depth_current_frame_weight", 0.5))
         metrics.update(normal_metrics)
-        return current_frame_weight * (weight * render_loss + depth_term), metrics, normal_term
+        return current_frame_weight * (weight * render_loss + depth_term), metrics, normal_term, aux_loss
     # [SIDA--]
 
     def forward(
@@ -1476,7 +1517,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 raise ValueError("The Gaussian normal head requires MoGe camera_top targets during training")
         else:
             contact_normal_target = None
-        loss_gaussian, gaussian_render_metrics, loss_contact_geometry = self._gaussian_rgb_render_loss(
+        loss_gaussian, gaussian_render_metrics, loss_contact_geometry, gaussian_aux_loss = self._gaussian_rgb_render_loss(
             outputs_embeds,
             camera_intrinsics=camera_intrinsics,
             camera_extrinsics=camera_extrinsics,
@@ -1581,7 +1622,7 @@ class FlowMatchingV2(FlowMatchingV1):
             moe_metrics.update(align_metrics)
         if not getattr(self, "_gaussian_action_loss_enabled", True):
             losses = losses * 0.0
-        return losses, loss_depth, loss_future_depth, loss_future_video, loss_gaussian, loss_contact_geometry, depth_preds, seq_wise_loss, router_z_loss, moe_metrics, future_depth_preds, future_video_preds, current_video_preds
+        return losses, loss_depth, loss_future_depth, loss_future_video, loss_gaussian, loss_contact_geometry, gaussian_aux_loss, depth_preds, seq_wise_loss, router_z_loss, moe_metrics, future_depth_preds, future_video_preds, current_video_preds
 
     def sample_actions(
         self,
@@ -1946,6 +1987,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
             loss_future_video,
             loss_gaussian,
             loss_contact_geometry,
+            gaussian_aux_loss,
             depth_preds,
             seq_wise_loss,
             router_z_loss,
@@ -1999,11 +2041,13 @@ class LingbotVlaV2Policy(PreTrainedModel):
             + loss_future_video
             + loss_gaussian
             + loss_contact_geometry
+            + gaussian_aux_loss
             + seq_wise_loss
             + router_z_loss
         )
         loss_dict["router_z_loss"] = router_z_loss.detach() if torch.is_tensor(router_z_loss) else router_z_loss
         loss_dict["gaussian_render_loss"] = loss_gaussian.detach()
+        loss_dict["gaussian_aux_loss"] = gaussian_aux_loss.detach()
         if moe_metrics:
             loss_dict.update(moe_metrics)
         return total_loss, loss_vla, loss_depth, loss_future_depth, loss_future_video, seq_wise_loss, loss_dict, depth_preds, future_depth_preds, future_video_preds, current_video_preds

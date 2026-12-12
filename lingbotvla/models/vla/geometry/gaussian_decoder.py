@@ -34,6 +34,10 @@ class GaussianParameters:
     sh: Tensor
     depth_map: Tensor | None = None
     normals: Tensor | None = None
+    # Kept for independent scale-overflow regularization: the gradient of a
+    # clamped tensor is zero above the cap, so the penalty must read this
+    # pre-clamp tensor.
+    scales_pre_clamp: Tensor | None = None
 
 
 def _reset_child_parameters(module: nn.Module) -> None:
@@ -281,6 +285,7 @@ class GaussianParameterDecoder(nn.Module):
         image_fusion_alpha: float = 1.0,
         stop_grad_geometry_for_appearance: bool = True,
         predict_normals: bool = False,
+        scale_max: float = 0.08,
     ) -> None:
         super().__init__()
         self.input_num_tokens = int(input_num_tokens)
@@ -294,6 +299,9 @@ class GaussianParameterDecoder(nn.Module):
 
         self.input_grid_size = input_grid_size
         self.token_dim = int(token_dim)
+        self.scale_max = float(scale_max)
+        if self.scale_max <= 0.0:
+            raise ValueError(f"scale_max must be positive, got {self.scale_max}")
         self.norm = nn.LayerNorm(hidden_dim)
         # LingBot-only 2560 -> 2048 interface from the architecture plan.
         self.input_proj = nn.Conv2d(hidden_dim, self.token_dim, kernel_size=1)
@@ -411,13 +419,13 @@ class GaussianParameterDecoder(nn.Module):
         else:
             means = torch.zeros((batch, self.num_gaussians, 3), device=tokens.device, dtype=decoder_dtype)
 
-        scales = scale_maps.reshape(batch, self.num_gaussians, 3).clamp(min=1e-7, max=10.0)
+        scales_pre_clamp = scale_maps.reshape(batch, self.num_gaussians, 3)
+        scales = scales_pre_clamp.clamp(min=1e-7, max=self.scale_max)
         normals = None
         if return_normals:
             if self.normal_head is None:
                 raise RuntimeError("Gaussian normal head is disabled")
             normals = F.normalize(self.normal_head(shared_features).float(), dim=1, eps=1e-6)
-
         return GaussianParameters(
             means=means,
             scales=scales,
@@ -427,5 +435,6 @@ class GaussianParameterDecoder(nn.Module):
             sh=sh,
             depth_map=depth_map.unsqueeze(1),
             normals=normals,
+            scales_pre_clamp=scales_pre_clamp,
         )
 # [SIDA--]

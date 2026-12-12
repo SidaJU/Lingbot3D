@@ -213,9 +213,30 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_render_size: int = field(default=224, metadata={"help": "Gaussian render resolution."})
     gaussian_use_fused_rasterizer: bool = field(default=True, metadata={"help": "Use CUDA Gaussian rasterizer."})
     gaussian_render_views: Optional[List[str]] = field(default=None, metadata={"help": "Views used for Gaussian render supervision."})
-    gaussian_scale_reg_weight: float = field(default=0.001, metadata={"help": "Gaussian scale regularization weight."})
-    gaussian_opacity_reg_weight: float = field(default=0.01, metadata={"help": "Gaussian opacity regularization weight."})
+    gaussian_scale_reg_weight: float = field(default=0.001, metadata={"help": "Independent Gaussian scale regularization weight."})
+    gaussian_opacity_reg_weight: float = field(default=0.001, metadata={"help": "Independent Gaussian opacity sparsity weight."})
     gaussian_edge_smooth_weight: float = field(default=0.01, metadata={"help": "Edge-aware depth smoothness weight."})
+    gaussian_scale_max: float = field(default=0.08, metadata={"help": "Render-time Gaussian scale cap."})
+    gaussian_scale_overflow_weight: float = field(
+        default=0.001,
+        metadata={"help": "Independent penalty on pre-clamp scales above gaussian_scale_max."},
+    )
+    gaussian_opacity_floor_threshold: float = field(
+        default=0.05,
+        metadata={"help": "Minimum mean opacity per local Gaussian block."},
+    )
+    gaussian_opacity_floor_weight: float = field(
+        default=0.01,
+        metadata={"help": "Independent penalty for local opacity blocks below the floor."},
+    )
+    gaussian_opacity_floor_block_size: int = field(
+        default=8,
+        metadata={"help": "Side length of a local opacity block on the 256x256 Gaussian grid."},
+    )
+    gaussian_sh_reg_weight: float = field(
+        default=0.0005,
+        metadata={"help": "Independent squared-SH regularization on the 9 masked coefficients."},
+    )
     gaussian_use_vggt_depth_target: bool = field(default=True, metadata={"help": "Use VGGT depth as the pseudo target."})
     gaussian_use_offline_depth_target: bool = field(default=True, metadata={"help": "Use offline DA2 depth loaded from the dataset."})
     gaussian_depth_loss_weight: float = field(default=0.1, metadata={"help": "Gaussian pseudo-depth loss weight."})

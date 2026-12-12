@@ -110,6 +110,15 @@ class LingbotVLAConfig(PretrainedConfig):
         gaussian_scale_reg_weight: float = 0.001,
         gaussian_opacity_reg_weight: float = 0.01,
         gaussian_edge_smooth_weight: float = 0.01,
+        # New guardrails default to neutral values so old checkpoints keep
+        # their original rendering/eval behavior. New training runs receive
+        # the active values from TrainConfig in tasks/vla/train_lingbotvla.py.
+        gaussian_scale_max: float = 10.0,
+        gaussian_scale_overflow_weight: float = 0.0,
+        gaussian_opacity_floor_threshold: float = 0.05,
+        gaussian_opacity_floor_weight: float = 0.0,
+        gaussian_opacity_floor_block_size: int = 8,
+        gaussian_sh_reg_weight: float = 0.0,
         gaussian_use_vggt_depth_target: bool = True,
         gaussian_use_offline_depth_target: bool = True,
         gaussian_depth_loss_weight: float = 0.1,
@@ -174,6 +183,12 @@ class LingbotVLAConfig(PretrainedConfig):
         self.gaussian_scale_reg_weight = gaussian_scale_reg_weight
         self.gaussian_opacity_reg_weight = gaussian_opacity_reg_weight
         self.gaussian_edge_smooth_weight = gaussian_edge_smooth_weight
+        self.gaussian_scale_max = gaussian_scale_max
+        self.gaussian_scale_overflow_weight = gaussian_scale_overflow_weight
+        self.gaussian_opacity_floor_threshold = gaussian_opacity_floor_threshold
+        self.gaussian_opacity_floor_weight = gaussian_opacity_floor_weight
+        self.gaussian_opacity_floor_block_size = gaussian_opacity_floor_block_size
+        self.gaussian_sh_reg_weight = gaussian_sh_reg_weight
         self.gaussian_use_vggt_depth_target = gaussian_use_vggt_depth_target
         self.gaussian_use_offline_depth_target = gaussian_use_offline_depth_target
         self.gaussian_depth_loss_weight = gaussian_depth_loss_weight

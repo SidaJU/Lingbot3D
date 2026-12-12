@@ -25,6 +25,9 @@ from .render_loss import (
     compute_edge_smooth_loss,
     compute_gaussian_depth_loss,
     compute_gaussian_regularization,
+    compute_local_opacity_floor_loss,
+    compute_scale_overflow_penalty,
+    compute_sh_reg,
     compute_rgb_render_loss,
 )
 
@@ -41,6 +44,9 @@ __all__ = [
     "compute_edge_smooth_loss",
     "compute_gaussian_depth_loss",
     "compute_gaussian_regularization",
+    "compute_local_opacity_floor_loss",
+    "compute_scale_overflow_penalty",
+    "compute_sh_reg",
     "compute_rgb_render_loss",
     "get_camera_params_for_view",
     "load_camera_metadata",

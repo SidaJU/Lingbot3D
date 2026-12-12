@@ -1565,7 +1565,7 @@ class FlowMatchingV2(FlowMatchingV1):
             moe_metrics.update(align_metrics)
         if not getattr(self, "_gaussian_action_loss_enabled", True):
             losses = losses * 0.0
-        return losses, loss_depth, loss_future_depth, loss_future_video, loss_gaussian, depth_preds, seq_wise_loss, router_z_loss, moe_metrics, future_depth_preds, future_video_preds, current_video_preds
+        return losses, loss_depth, loss_future_depth, loss_future_video, loss_gaussian, gaussian_aux_loss, depth_preds, seq_wise_loss, router_z_loss, moe_metrics, future_depth_preds, future_video_preds, current_video_preds
 
     def sample_actions(
         self,
@@ -1927,6 +1927,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
             loss_future_depth,
             loss_future_video,
             loss_gaussian,
+            gaussian_aux_loss,
             depth_preds,
             seq_wise_loss,
             router_z_loss,

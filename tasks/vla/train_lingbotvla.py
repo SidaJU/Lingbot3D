@@ -711,6 +711,14 @@ def main():
             f"update_interval={args.train.bias_update_interval})"
         )
 
+    # Capture pre-scheduler base LRs before build_lr_scheduler() applies step-0
+    # warmup scaling (which sets param_group["lr"] to 0.0 when lr_warmup_ratio > 0).
+    _gaussian_last_stage = None
+    _gaussian_group_base_lrs = {}
+    for _group_idx, _group in enumerate(optimizer.param_groups):
+        if _group.get("gaussian_branch", False):
+            _gaussian_group_base_lrs[_group_idx] = float(_group["lr"])
+
     total_train_steps = args.train.train_steps * args.train.num_train_epochs
     if args.train.max_steps is not None:
         total_train_steps = min(total_train_steps, args.train.max_steps)
@@ -726,11 +734,6 @@ def main():
     )
 
     # [SIDA++] official GaussianDream two-stage schedule hook.
-    _gaussian_last_stage = None
-    _gaussian_group_base_lrs = {}
-    for _group_idx, _group in enumerate(optimizer.param_groups):
-        if _group.get("gaussian_branch", False):
-            _gaussian_group_base_lrs[_group_idx] = float(_group["lr"])
 
     def _apply_gaussian_training_stage(step: int):
         nonlocal _gaussian_last_stage
@@ -771,9 +774,13 @@ def main():
         args.train.gaussian_depth_loss_weight = depth_weight
         for group_idx, base_lr in _gaussian_group_base_lrs.items():
             scaled_lr = base_lr * lr_scale
-            optimizer.param_groups[group_idx]["lr"] = scaled_lr
             if hasattr(lr_scheduler, "base_lrs") and group_idx < len(lr_scheduler.base_lrs):
+                prev_base = lr_scheduler.base_lrs[group_idx]
                 lr_scheduler.base_lrs[group_idx] = scaled_lr
+                if prev_base > 0:
+                    optimizer.param_groups[group_idx]["lr"] *= scaled_lr / prev_base
+            else:
+                optimizer.param_groups[group_idx]["lr"] = scaled_lr
         _gaussian_last_stage = stage
         logger.info_rank0(f"Applied Gaussian training stage: {stage_state}")
     # [SIDA--]

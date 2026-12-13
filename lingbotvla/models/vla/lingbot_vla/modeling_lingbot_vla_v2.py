@@ -528,7 +528,6 @@ class FlowMatchingV2(FlowMatchingV1):
                 image_size=int(getattr(self.config, "gaussian_vggt_image_size", 518)),
                 feature_dim=int(getattr(self.config, "gaussian_vggt_feature_dim", 2048)),
                 output_grid=int(getattr(self.config, "gaussian_vggt_output_grid", 32)),
-                score_dim=self.config.gaussian_token_score_dim,
                 freeze=bool(getattr(self.config, "gaussian_vggt_freeze", True)),
                 use_depth=bool(getattr(self.config, "gaussian_use_vggt_depth_target", True)),
                 use_lora=bool(getattr(self.config, "gaussian_vggt_use_lora", True)),
@@ -550,6 +549,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 allocation=getattr(self.config, "gaussian_token_allocation", "disabled"),
                 state_dim=self.config.max_state_dim,
                 output_grid=int(getattr(self.config, "gaussian_vggt_output_grid", 32)),
+                score_dim=int(getattr(self.config, "gaussian_token_score_dim", 32)),
             )
             self.gaussian_decoder = GaussianParameterDecoder(
                 hidden_dim=vlm_hidden_size,

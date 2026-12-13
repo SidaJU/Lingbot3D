@@ -1,7 +1,12 @@
 import json
 import os
 import re
+import sys
 import time
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from io import BytesIO

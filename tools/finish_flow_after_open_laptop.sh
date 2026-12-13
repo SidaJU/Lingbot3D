@@ -5,7 +5,7 @@
 set -uo pipefail
 
 P=/PP/zhicheng/slfan/project03/SIDAZHU/Lingbot3D
-WM=$P/../Lingbot3D_worldmodel_probe
+WM=$P/../Lingbot3D_worldmodel
 PY=$P/envs/Lingbot3D/bin/python
 OLD_PID=4000290
 LOG=$P/generate_all_logs/flow_generation_fixed.log

@@ -256,6 +256,15 @@ def load_model_weights(
             name = weight_loader.map_ckpt_key(ckpt_key, load_vlm_only=load_vlm_only, post_training=post_training)
             if name is None:
                 continue
+            # PEFT wraps LoRA-targeted Linear layers and moves their pretrained
+            # weights under ``base_layer``; keep official checkpoints loadable.
+            if name not in buffer_dict and name not in parameter_names:
+                for suffix in (".weight", ".bias"):
+                    if name.endswith(suffix):
+                        base_name = name[: -len(suffix)] + ".base_layer" + suffix
+                        if base_name in parameter_names:
+                            name = base_name
+                            break
             if name in buffer_dict:
                 buffer_dict[name] = tensor.clone()
             elif name in parameter_names:
@@ -282,7 +291,13 @@ def load_model_weights(
         _dispatch_buffer(model, name, buffer)
 
     if post_training:
-        assert len(parameter_names) == 0, f"Missing {parameter_names} during Post-Training. This is not allowed!!!"
+        allowed_missing_markers = (".lora_A.", ".lora_B.")
+        strict_missing = {
+            name for name in parameter_names if not any(marker in name for marker in allowed_missing_markers)
+        }
+        if parameter_names - strict_missing:
+            logger.info_rank0("Initializing new LoRA parameters absent from the official checkpoint.")
+        assert len(strict_missing) == 0, f"Missing {strict_missing} during Post-Training. This is not allowed!!!"
         if adanorm_time:
             logger.info_rank0(">>> Parameters in AdaNorm has been ZERO initialized.")
             exclude_keywords = [

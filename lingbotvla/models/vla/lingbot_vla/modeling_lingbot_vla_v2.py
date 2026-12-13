@@ -466,6 +466,18 @@ class FlowMatchingV2(FlowMatchingV1):
             if hasattr(config, name):
                 setattr(qwenvl_with_export_config, name, getattr(config, name))
         self.qwenvl_with_expert = QwenvlWithExpertV2Model(qwenvl_with_export_config, eval)
+        if bool(getattr(self.config, "enable_vlm_lora", False)):
+            from .lora_setup import inject_vlm_lora
+
+            inject_vlm_lora(
+                self.qwenvl_with_expert,
+                rank=int(getattr(self.config, "vlm_lora_rank", 8)),
+                alpha=int(getattr(self.config, "vlm_lora_alpha", 16)),
+                target_modules=tuple(
+                    getattr(self.config, "vlm_lora_targets", ("q_proj", "k_proj", "v_proj", "o_proj"))
+                ),
+                freeze_action_expert=bool(getattr(self.config, "vlm_lora_freeze_action_expert", False)),
+            )
         self.config.proj_width = qwenvl_with_export_config.qwen_expert_config.hidden_size
         self.config.initializer_range = getattr(qwenvl_with_export_config.qwen_expert_config, "initializer_range", None)
 
@@ -1194,6 +1206,19 @@ class FlowMatchingV2(FlowMatchingV1):
                     moe_metrics["_token_moe_expert_counts"] = token_expert_counts
         return seq_wise_loss, router_z_loss, moe_metrics
 
+    def set_action_branch_trainable(self, trainable: bool) -> None:
+        qwen_expert = getattr(self.qwenvl_with_expert, "qwen_expert", None)
+        if qwen_expert is not None:
+            qwen_expert.requires_grad_(bool(trainable))
+        for module in (
+            self.state_proj,
+            self.action_in_proj,
+            self.action_out_proj,
+            self.action_time_mlp_in,
+            self.action_time_mlp_out,
+        ):
+            module.requires_grad_(bool(trainable))
+
 
 class LingbotVlaV2Policy(PreTrainedModel):
     config_class = LingbotVLAV2Config
@@ -1229,6 +1254,9 @@ class LingbotVlaV2Policy(PreTrainedModel):
 
     def reset(self):
         return None
+
+    def set_action_branch_trainable(self, trainable: bool) -> None:
+        self.model.set_action_branch_trainable(trainable)
 
     def get_optim_params(self) -> dict:
         return self.parameters()

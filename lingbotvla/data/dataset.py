@@ -17,6 +17,7 @@ import os
 from typing import Callable, Dict, List, Literal, Optional
 
 import torch
+import datasets as _hf_datasets
 from datasets import load_dataset
 from datasets.distributed import split_dataset_by_node
 from torch.utils.data import Dataset, IterableDataset
@@ -33,6 +34,10 @@ from ..utils.dist_utils import main_process_first
 from .vla_data import *
 
 logger = logging.get_logger(__name__)
+
+# Local parquet datasets do not need a multi-TB HF datasets cache. Disabling
+# it avoids filling disk during full dataset initialization.
+_hf_datasets.disable_caching()
 
 try:
     import datasets.features.features as features

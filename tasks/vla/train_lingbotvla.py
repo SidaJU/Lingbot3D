@@ -194,6 +194,34 @@ class MyTrainingArguments(TrainingArguments):
         default=False,
         metadata={"help": "Whether to use MoE."},
     )
+    enable_vlm_lora: bool = field(
+        default=False,
+        metadata={"help": "Whether to freeze VLM and inject LoRA into qwenvl."},
+    )
+    vlm_lora_rank: int = field(
+        default=8,
+        metadata={"help": "LoRA rank for VLM."},
+    )
+    vlm_lora_alpha: int = field(
+        default=16,
+        metadata={"help": "LoRA alpha for VLM."},
+    )
+    vlm_lora_targets: List[str] = field(
+        default_factory=lambda: ["q_proj", "k_proj", "v_proj", "o_proj"],
+        metadata={"help": "Target module suffixes for VLM LoRA."},
+    )
+    vlm_lora_freeze_action_expert: bool = field(
+        default=False,
+        metadata={"help": "Whether to also freeze qwen_expert when VLM LoRA is enabled."},
+    )
+    vlm_lora_staged_training: bool = field(
+        default=False,
+        metadata={"help": "Freeze action expert during stage 1 and unfreeze in stage 2."},
+    )
+    vlm_lora_stage1_steps: int = field(
+        default=9000,
+        metadata={"help": "Step threshold to unfreeze action expert in staged VLM LoRA training."},
+    )
     token_moe_layers: Optional[List[int]] = field(
         default=None,
         metadata={"help": "Layer indices for token-level routing MoE, e.g. [1,2,...,34]."},
@@ -566,6 +594,30 @@ def main():
         lr_start=args.train.lr_start,
     )
 
+    _vlm_lora_last_stage = None
+
+    def _apply_vlm_lora_stage(step: int):
+        nonlocal _vlm_lora_last_stage
+        if not (
+            bool(getattr(args.train, "enable_vlm_lora", False))
+            and bool(getattr(args.train, "vlm_lora_staged_training", False))
+        ):
+            return
+        stage1_steps = int(getattr(args.train, "vlm_lora_stage1_steps", 9000))
+        stage = 1 if step < stage1_steps else 2
+        if _vlm_lora_last_stage == stage:
+            return
+        action_trainable = stage == 2
+        policy = getattr(model, "module", model)
+        set_trainable = getattr(policy, "set_action_branch_trainable", None)
+        if set_trainable is None:
+            raise RuntimeError("Staged VLM LoRA training requires policy.set_action_branch_trainable")
+        set_trainable(action_trainable)
+        _vlm_lora_last_stage = stage
+        logger.info_rank0(
+            f"Applied VLM LoRA stage {stage} at step {step}: action_expert_trainable={action_trainable}"
+        )
+
     if args.train.global_rank == 0:
         log_dir=f"{args.train.output_dir}/runs/"
         writer = AsyncTBWriter(log_dir=log_dir)
@@ -728,6 +780,7 @@ def main():
         for epoch_step in range(start_step, args.train.train_steps):
             current_epoch_step_for_eval = epoch_step + 1
             global_step += 1
+            _apply_vlm_lora_stage(global_step)
             try:
                 micro_batches: List[Dict[str, Any]] = next(data_iterator)
             except StopIteration:

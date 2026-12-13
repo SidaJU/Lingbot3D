@@ -179,7 +179,15 @@ class LingbotVLAConfig(PretrainedConfig):
         self.vit_attn_implementation = vit_attn_implementation
 
 class LingbotVLAV2Config(LingbotVLAConfig):
-    def __init__(self, **kwargs):
+    def __init__(
+        self,
+        enable_vlm_lora: bool = False,
+        vlm_lora_rank: int = 8,
+        vlm_lora_alpha: int = 16,
+        vlm_lora_targets: Optional[list] = None,
+        vlm_lora_freeze_action_expert: bool = False,
+        **kwargs,
+    ):
         kwargs.setdefault("attention_implementation", "flex_cached")
         kwargs.setdefault("vit_attn_implementation", "flash_attention_2")
         kwargs.setdefault("action_num_attention_heads", 32)
@@ -193,6 +201,13 @@ class LingbotVLAV2Config(LingbotVLAConfig):
         super().__init__(**kwargs)
         self.architectures = ["LingbotVlaV2Policy"]
         self.vlm_family = "qwen3_vl"
+        self.enable_vlm_lora = enable_vlm_lora
+        self.vlm_lora_rank = vlm_lora_rank
+        self.vlm_lora_alpha = vlm_lora_alpha
+        self.vlm_lora_targets = list(
+            vlm_lora_targets if vlm_lora_targets is not None else ["q_proj", "k_proj", "v_proj", "o_proj"]
+        )
+        self.vlm_lora_freeze_action_expert = vlm_lora_freeze_action_expert
 
 
 ConfigClass = [LingbotVLAConfig, LingbotVLAV2Config]

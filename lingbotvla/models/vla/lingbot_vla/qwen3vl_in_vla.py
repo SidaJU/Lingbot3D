@@ -31,6 +31,19 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 logger = logging.get_logger(__name__)
 
 
+def _linear_weight_dtype(module):
+    """Get the weight dtype for a Linear or a LoRA-wrapped Linear.
+
+    OrthoGeo-VLA's DualSubspaceLoRALinear wraps the original nn.Linear in
+    ``base_layer`` and has no ``weight`` attribute of its own, so direct
+    ``module.weight.dtype`` access breaks once dual LoRA is injected.
+    """
+    target = module
+    while not hasattr(target, "weight") and hasattr(target, "base_layer"):
+        target = target.base_layer
+    return target.weight.dtype
+
+
 def _qwen3vl_no_init_weights(self, module):
     return
 
@@ -174,7 +187,7 @@ class Qwen3VLTextDecoderLayer(GradientCheckpointingLayer):
         output_atten: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
-        param_dtype = self.self_attn.q_proj.weight.dtype
+        param_dtype = _linear_weight_dtype(self.self_attn.q_proj)
         hidden_states = hidden_states.to(param_dtype)
         if att_output is not None:
             att_output = att_output.to(param_dtype)
@@ -188,8 +201,9 @@ class Qwen3VLTextDecoderLayer(GradientCheckpointingLayer):
             return query_state, key_state, value_state
 
         if output_atten:
-            if att_output.dtype != self.self_attn.o_proj.weight.dtype:
-                att_output = att_output.to(self.self_attn.o_proj.weight.dtype)
+            _o_dtype = _linear_weight_dtype(self.self_attn.o_proj)
+            if att_output.dtype != _o_dtype:
+                att_output = att_output.to(_o_dtype)
             out_emb = self.self_attn.o_proj(att_output[:, start:end])
             out_emb += hidden_states
             after_first_residual = out_emb.clone()

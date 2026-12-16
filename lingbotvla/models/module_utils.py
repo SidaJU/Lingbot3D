@@ -551,6 +551,10 @@ def load_model_weights(
             ".lora_B.",
             ".lora_down.",
             ".lora_up.",
+            "lora_geo_A",
+            "lora_geo_B",
+            "lora_act_A",
+            "lora_act_B",
         )
         strict_missing = {
             name for name in parameter_names

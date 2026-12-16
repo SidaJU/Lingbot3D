@@ -213,9 +213,30 @@ class MyTrainingArguments(TrainingArguments):
     gaussian_render_size: int = field(default=224, metadata={"help": "Gaussian render resolution."})
     gaussian_use_fused_rasterizer: bool = field(default=True, metadata={"help": "Use CUDA Gaussian rasterizer."})
     gaussian_render_views: Optional[List[str]] = field(default=None, metadata={"help": "Views used for Gaussian render supervision."})
-    gaussian_scale_reg_weight: float = field(default=0.001, metadata={"help": "Gaussian scale regularization weight."})
-    gaussian_opacity_reg_weight: float = field(default=0.01, metadata={"help": "Gaussian opacity regularization weight."})
+    gaussian_scale_reg_weight: float = field(default=0.001, metadata={"help": "Independent Gaussian scale regularization weight."})
+    gaussian_opacity_reg_weight: float = field(default=0.001, metadata={"help": "Independent Gaussian opacity sparsity weight."})
     gaussian_edge_smooth_weight: float = field(default=0.01, metadata={"help": "Edge-aware depth smoothness weight."})
+    gaussian_scale_max: float = field(default=0.08, metadata={"help": "Render-time Gaussian scale cap."})
+    gaussian_scale_overflow_weight: float = field(
+        default=0.001,
+        metadata={"help": "Independent penalty on pre-clamp scales above gaussian_scale_max."},
+    )
+    gaussian_opacity_floor_threshold: float = field(
+        default=0.05,
+        metadata={"help": "Minimum mean opacity per local Gaussian block."},
+    )
+    gaussian_opacity_floor_weight: float = field(
+        default=0.01,
+        metadata={"help": "Independent penalty for local opacity blocks below the floor."},
+    )
+    gaussian_opacity_floor_block_size: int = field(
+        default=8,
+        metadata={"help": "Side length of a local opacity block on the 256x256 Gaussian grid."},
+    )
+    gaussian_sh_reg_weight: float = field(
+        default=0.0005,
+        metadata={"help": "Independent squared-SH regularization on the 9 masked coefficients."},
+    )
     gaussian_use_vggt_depth_target: bool = field(default=True, metadata={"help": "Use VGGT depth as the pseudo target."})
     gaussian_use_offline_depth_target: bool = field(default=True, metadata={"help": "Use offline DA2 depth loaded from the dataset."})
     gaussian_depth_loss_weight: float = field(default=0.1, metadata={"help": "Gaussian pseudo-depth loss weight."})
@@ -690,6 +711,14 @@ def main():
             f"update_interval={args.train.bias_update_interval})"
         )
 
+    # Capture pre-scheduler base LRs before build_lr_scheduler() applies step-0
+    # warmup scaling (which sets param_group["lr"] to 0.0 when lr_warmup_ratio > 0).
+    _gaussian_last_stage = None
+    _gaussian_group_base_lrs = {}
+    for _group_idx, _group in enumerate(optimizer.param_groups):
+        if _group.get("gaussian_branch", False):
+            _gaussian_group_base_lrs[_group_idx] = float(_group["lr"])
+
     total_train_steps = args.train.train_steps * args.train.num_train_epochs
     if args.train.max_steps is not None:
         total_train_steps = min(total_train_steps, args.train.max_steps)
@@ -705,11 +734,6 @@ def main():
     )
 
     # [SIDA++] official GaussianDream two-stage schedule hook.
-    _gaussian_last_stage = None
-    _gaussian_group_base_lrs = {}
-    for _group_idx, _group in enumerate(optimizer.param_groups):
-        if _group.get("gaussian_branch", False):
-            _gaussian_group_base_lrs[_group_idx] = float(_group["lr"])
 
     def _apply_gaussian_training_stage(step: int):
         nonlocal _gaussian_last_stage
@@ -750,9 +774,13 @@ def main():
         args.train.gaussian_depth_loss_weight = depth_weight
         for group_idx, base_lr in _gaussian_group_base_lrs.items():
             scaled_lr = base_lr * lr_scale
-            optimizer.param_groups[group_idx]["lr"] = scaled_lr
             if hasattr(lr_scheduler, "base_lrs") and group_idx < len(lr_scheduler.base_lrs):
+                prev_base = lr_scheduler.base_lrs[group_idx]
                 lr_scheduler.base_lrs[group_idx] = scaled_lr
+                if prev_base > 0:
+                    optimizer.param_groups[group_idx]["lr"] *= scaled_lr / prev_base
+            else:
+                optimizer.param_groups[group_idx]["lr"] = scaled_lr
         _gaussian_last_stage = stage
         logger.info_rank0(f"Applied Gaussian training stage: {stage_state}")
     # [SIDA--]

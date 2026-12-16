@@ -141,6 +141,74 @@ def compute_gaussian_regularization(
     return reg
 
 
+def compute_scale_overflow_penalty(
+    scales_pre_clamp: torch.Tensor,
+    max_scale: float = 0.08,
+    weight: float = 0.001,
+) -> torch.Tensor:
+    """Penalize scales above the render cap using the pre-clamp tensor.
+
+    ``scales_pre_clamp`` is the ``softplus(scale_raw) * 0.01`` tensor before
+    ``clamp(max=gaussian_scale_max)``. Reading the clamped tensor would give
+    zero gradient above the cap, so the overflow would be invisible to SGD.
+    """
+    if scales_pre_clamp.numel() == 0:
+        return scales_pre_clamp.new_zeros(())
+    excess = F.relu(scales_pre_clamp.float() - float(max_scale))
+    return float(weight) * excess.mean()
+
+
+def compute_local_opacity_floor_loss(
+    opacities: torch.Tensor,
+    threshold: float = 0.05,
+    block_size: int = 8,
+    weight: float = 0.01,
+) -> torch.Tensor:
+    """Penalize 8x8 blocks whose mean opacity is too low.
+
+    The Gaussian grid is 256x256 (65,536 Gaussians), so an 8x8 block gives a
+    32x32 grid of local averages. A local floor avoids forcing every point to
+    be opaque, which would make background Gaussians occlude foreground ones.
+    """
+    if opacities.numel() == 0:
+        return opacities.new_zeros(())
+    if opacities.ndim != 3 or opacities.shape[-1] != 1:
+        raise ValueError(f"opacities must be [B,N,1], got {tuple(opacities.shape)}")
+    batch, num_gaussians, _ = opacities.shape
+    grid_size = int(num_gaussians**0.5)
+    if grid_size * grid_size != num_gaussians:
+        raise ValueError(f"Gaussian count must be a square grid, got {num_gaussians}")
+    block_size = int(block_size)
+    if block_size <= 0 or grid_size % block_size != 0:
+        raise ValueError(f"block_size={block_size} must divide grid_size={grid_size}")
+    blocks = block_size
+    tiles = grid_size // blocks
+    block_mean = (
+        opacities.float()
+        .reshape(batch, tiles, blocks, tiles, blocks, 1)
+        .mean(dim=(2, 4))
+        .squeeze(-1)
+    )
+    return float(weight) * F.relu(float(threshold) - block_mean).mean()
+
+
+def compute_sh_reg(sh: torch.Tensor, weight: float = 0.0005) -> torch.Tensor:
+    """Official GaussianDream SH-square penalty on the 9 masked coefficients.
+
+    The LingBot decoder pads masked SH to 12 channels before returning it to
+    the renderer. GaussianDream applies the penalty to the 9-dimensional
+    masked tensor before padding, so reshape back and slice the first nine.
+    """
+    if sh.numel() == 0:
+        return sh.new_zeros(())
+    values = sh.float()
+    if values.ndim == 4:
+        values = values.reshape(*values.shape[:-2], values.shape[-2] * values.shape[-1])
+    elif values.ndim != 3:
+        raise ValueError(f"sh must be [B,N,4,3] or [B,N,12], got {tuple(sh.shape)}")
+    return float(weight) * values[..., :9].square().mean()
+
+
 def compute_edge_smooth_loss(rgb: torch.Tensor, depth_map: torch.Tensor) -> torch.Tensor:
     """GaussianDream edge-aware disparity smoothness.
 

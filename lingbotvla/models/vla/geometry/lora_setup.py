@@ -91,10 +91,19 @@ class DualSubspaceLoRALinear(nn.Module):
         else:
             raise ValueError(f"Unsupported dual LoRA stage: {stage}")
 
+    @staticmethod
+    def _full_tensor(tensor: Tensor) -> Tensor:
+        """All-gather FSDP2/DTensor sharded weights into a local full tensor."""
+        return tensor.full_tensor() if hasattr(tensor, "full_tensor") else tensor
+
     def orthogonal_loss(self) -> Tensor:
         """Bidirectional subspace orthogonality between Act-LoRA and frozen Geo-LoRA."""
-        a_overlap = (self.lora_act_A @ self.lora_geo_A.detach().t()).pow(2).mean()
-        b_overlap = (self.lora_geo_B.detach().t() @ self.lora_act_B).pow(2).mean()
+        act_a = self._full_tensor(self.lora_act_A)
+        geo_a = self._full_tensor(self.lora_geo_A.detach())
+        act_b = self._full_tensor(self.lora_act_B)
+        geo_b = self._full_tensor(self.lora_geo_B.detach())
+        a_overlap = (act_a @ geo_a.t()).pow(2).mean()
+        b_overlap = (geo_b.t() @ act_b).pow(2).mean()
         return a_overlap + b_overlap
 
     @torch.no_grad()

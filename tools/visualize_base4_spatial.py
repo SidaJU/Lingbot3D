@@ -29,6 +29,7 @@ def references(spatial_file, camera_file, frame, depth, plane_hand=None):
             ("event_valid", "event_valid"), ("geometry_valid", "pre_contact_geometry_valid"))}
         targets["triangles"] = torch.from_numpy(s["finger_triangles_m"])[None]
         targets["triangle_valid"] = torch.from_numpy(s["triangle_valid"])[None]
+        targets["event_valid"] &= bool(s["point_valid"].any())
     image_h, image_w = metadata["image_sizes"]["camera_top"]
     if plane_hand is not None:
         hand = ("left", "right").index(plane_hand)

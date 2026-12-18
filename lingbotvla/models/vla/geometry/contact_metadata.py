@@ -102,7 +102,11 @@ class SpatialContactIndex:
                     "poses": np.zeros((2,2,4,4),np.float32), "triangles": np.zeros((2,2,64,3,3),np.float32),
                     "triangle_valid": np.zeros((2,2,64),bool), "event": np.zeros(2,bool),
                     "event_valid": np.zeros(2,bool), "geometry_valid": np.zeros(2,bool)}
+        # All five tasks require a target touch. If a successful replay records
+        # no qualified contact on either hand, its all-negative event stream
+        # cannot establish negative evidence for spatial contact supervision.
+        has_contact = a["point_valid"].any()
         return {"points": a["contact_point_world_m"][frame], "point_valid": a["point_valid"][frame],
                 "poses": a["finger_to_world"][frame], "triangles": a["finger_triangles_m"],
                 "triangle_valid": a["triangle_valid"], "event": a["contact_event"][frame],
-                "event_valid": a["event_valid"][frame], "geometry_valid": a["pre_contact_geometry_valid"][frame]}
+                "event_valid": a["event_valid"][frame] & has_contact, "geometry_valid": a["pre_contact_geometry_valid"][frame]}

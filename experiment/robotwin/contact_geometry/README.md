@@ -152,7 +152,11 @@ as ground-truth scene depth or storing hundreds of GB of maps:
   surface, so an ablation can assess their redundancy.
 - Contact loss balances positive neighborhoods and background. Regressions use
   10 cm units and 1 cm Smooth L1 transition. All-invalid frames produce zero
-  auxiliary loss; the action training sample remains in the batch.
+  auxiliary loss; the action training sample remains in the batch. A successful
+  replay with no qualified contact on either hand (seen in some click_bell
+  episodes under the original three-step contact criterion) is masked for
+  the spatial event loss. This avoids interpreting an unobserved short touch as
+  a negative event throughout the trajectory.
 - Query centers are detached so target generation cannot move the model
   geometry to reduce its own supervision. Metric FP32 inputs are preserved
   through mixed-precision wrapping as int32 bit representations.

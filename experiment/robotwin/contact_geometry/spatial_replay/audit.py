@@ -15,7 +15,7 @@ def audit():
     mapping_root = ROOT.parent / "Lingbot3D_3dbase2/data/trajectory_aligned_cameras"
     camera_root = ROOT / "data/camera_sidecars"
     errors = []
-    frames = events = positives = geometry_frames = 0
+    frames = events = positives = geometry_frames = unobserved = 0
     for dataset in report["datasets"]:
         name = dataset["dataset"]
         mapping = {int(r["episode_index"]): r for r in json.loads((mapping_root / name / "episodes.json").read_text())}
@@ -42,11 +42,13 @@ def audit():
                         cam_map=np.array(json.loads(c["__meta_json__"].item())["source_frame_indices"])
                         assert cam_map.shape==(t,) and np.array_equal(cam_map[raw>=0],raw[raw>=0])
                     frames+=t
-                    events+=int(valid.sum()); positives+=int((event&valid).sum()); geometry_frames+=int(geom.sum())
+                    has_contact = bool(point.any())
+                    unobserved += int(not has_contact)
+                    events+=int((valid & has_contact).sum()); positives+=int((event & valid & has_contact).sum()); geometry_frames+=int(geom.sum())
             except Exception as exc:
                 errors.append({"file":str(path),"error":repr(exc)})
     report.update({"frames":frames,"valid_hand_events":events,"positive_hand_events":positives,
-                   "valid_hand_geometry_frames":geometry_frames,"invalid_files":errors})
+                   "valid_hand_geometry_frames":geometry_frames,"episodes_without_qualified_contact":unobserved,"invalid_files":errors})
     tmp = RUN/f"audit.{os.getpid()}.json.tmp"
     tmp.write_text(json.dumps(report,indent=2)+"\n")
     tmp.replace(RUN/"audit.json")

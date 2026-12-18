@@ -1,7 +1,10 @@
-"""Training-only objective heads for the shared Gaussian prefix."""
+"""Contact geometry heads for the shared Gaussian prefix."""
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+
+METRIC_UNIT_M = 0.1
 
 
 def masked_mean(values, valid):
@@ -18,12 +21,25 @@ class ContactGeometryHeads(nn.Module):
         })
         self.positive_weight = positive_weight
 
+    def _predict(self, tokens):
+        pooled = tokens.mean(dim=1)
+        return {name: head(pooled).float() for name, head in self.heads.items()}
+
+    def predict(self, tokens):
+        raw = self._predict(tokens)
+        predictions = {}
+        if "event" in raw:
+            predictions["contact_probability"] = raw["event"].sigmoid()
+        for name in ("distance", "sdf"):
+            if name in raw:
+                predictions[f"{name}_m"] = raw[name] * METRIC_UNIT_M
+        return predictions
+
     def forward(self, tokens, targets):
         if targets is None or targets.shape != (tokens.shape[0], 5, 2):
             raise ValueError("Contact geometry supervision requires LeRobot targets with shape [B,5,2]")
         event, event_valid, distance, sdf, geometry_valid = targets.float().unbind(dim=1)
-        pooled = tokens.mean(dim=1)
-        predictions = {name: head(pooled).float() for name, head in self.heads.items()}
+        predictions = self._predict(tokens)
         losses = {}
         if "event" in predictions:
             logits = predictions["event"]
@@ -33,10 +49,10 @@ class ContactGeometryHeads(nn.Module):
             losses["event"] = masked_mean(error, event_valid)
         # Express the metric regressions in units of 10 cm; Huber transitions at 1 cm.
         if "distance" in predictions:
-            error = F.smooth_l1_loss(predictions["distance"], distance / 0.1, beta=0.1, reduction="none")
+            error = F.smooth_l1_loss(predictions["distance"], distance / METRIC_UNIT_M, beta=0.1, reduction="none")
             losses["distance"] = masked_mean(error, geometry_valid)
         if "sdf" in predictions:
-            error = F.smooth_l1_loss(predictions["sdf"], sdf / 0.1, beta=0.1, reduction="none")
+            error = F.smooth_l1_loss(predictions["sdf"], sdf / METRIC_UNIT_M, beta=0.1, reduction="none")
             losses["sdf"] = masked_mean(error, geometry_valid)
         weighted = sum(self.weights[name] * loss for name, loss in losses.items())
         metrics = {f"contact_geometry/{name}_loss": loss.detach() for name, loss in losses.items()}

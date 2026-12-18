@@ -108,7 +108,8 @@ class PolicyPreprocessMixin:
         use_compile: bool = False,
         capture_time: bool = False,
         sample_compile_fn: callable = None,
-    ) -> Tensor:
+        return_contact_geometry: bool = False,
+    ) -> Tensor | tuple[Tensor, dict[str, Tensor]]:
         """Run one model forward for a batch of already-transformed observations.
 
         Single-sample inference in ``select_action`` builds a leading batch
@@ -146,6 +147,8 @@ class PolicyPreprocessMixin:
         if state.ndim == 1:
             state = state.unsqueeze(0)
 
+        if capture_time and return_contact_geometry:
+            raise ValueError("Contact export requires capture_time=False")
         if capture_time:
             with torch.inference_mode():
                 for _ in range(3):
@@ -179,6 +182,7 @@ class PolicyPreprocessMixin:
                 gpu_times = [starts[i].elapsed_time(ends[i]) for i in range(iters)]
                 print(f"sample_actions avg time: {sum(gpu_times)/len(gpu_times):.4f} ms, min time: {min(gpu_times):.4f} ms, max time: {max(gpu_times):.4f} ms")
         else:
+            contact_options = {"return_contact_geometry": True} if return_contact_geometry else {}
             actions = sample_compile_fn(
                             images.to(dtype=dtype, device=device),
                             img_masks.to(device=device),
@@ -187,13 +191,19 @@ class PolicyPreprocessMixin:
                             state.to(dtype=dtype, device=device),
                             image_grid_thw=self._to_device_image_grid_thw(image_grid_thw, device),
                             gaussian_rgb_images=gaussian_rgb_images,
+                            **contact_options,
             )
 
+        if return_contact_geometry:
+            actions, contact_geometry = actions
         delta_time = time.time() - s1
         print(f"sample_actions batch={actions.shape[0]} cost {delta_time} s")
         if use_bf16:
             observation["state"] = observation["state"].to(dtype=torch.float32)
-        return actions.to(dtype=torch.float32, device="cpu")
+        actions = actions.to(dtype=torch.float32, device="cpu")
+        if return_contact_geometry:
+            return actions, {name: value.detach().cpu() for name, value in contact_geometry.items()}
+        return actions
 
 class LingBotVlaV2InferencePolicy(PolicyPreprocessMixin, LingbotVlaV2Policy):
     pass # Only combine necessary functions
@@ -214,6 +224,7 @@ class LingbotVLAv2Server:
         use_bf16=True,
         use_fp32=False,
         use_compile=False,
+        contact_export_dir=None,
     ) -> None:
         assert not (use_bf16 and use_fp32), 'Bfloat16 or Float32!!!'
         self.adaptive_ensemble_alpha = adaptive_ensemble_alpha
@@ -241,6 +252,13 @@ class LingbotVLAv2Server:
         self.use_bf16 = use_bf16
         self.use_fp32 = use_fp32
         self.action_key: str= "action"
+        self.contact_recorder = None
+        if contact_export_dir is not None:
+            from deploy.contact_geometry_export import ContactRecorder
+
+            if self.vla.model.contact_geometry_heads is None:
+                raise ValueError("Contact export requires a checkpoint with contact geometry heads")
+            self.contact_recorder = ContactRecorder(contact_export_dir)
 
     def load_model_weights(self, path_to_pi_model, strict=True):
         all_safetensors = glob(os.path.join(path_to_pi_model, "*.safetensors"))
@@ -368,6 +386,9 @@ class LingbotVLAv2Server:
         self.last_action_chunk = None
         self.last_normalized_action_chunk = None
 
+        if self.contact_recorder is not None:
+            self.contact_recorder.start_episode()
+
         robot_config = f'configs/robot_configs/{robo_name}.yaml'
         
         with open(robot_config, 'r') as f:
@@ -450,7 +471,7 @@ class LingbotVLAv2Server:
             return torch.stack(padded, dim=0)
 
         raise ValueError(f"Cannot batch tensors with different shapes: {shapes}")
-    def _infer_batch(self, observations, return_normalized=False):
+    def _infer_batch(self, observations, return_normalized=False, *, contact_callback=None):
         if not isinstance(observations, (list, tuple)) or len(observations) == 0:
             raise ValueError("batch observation must be a non-empty list")
         applied = [self._prepare_model_input(obs) for obs in observations] # bsize, dict{key }
@@ -463,14 +484,22 @@ class LingbotVLAv2Server:
             else:
                 batch_observation[key] = values
 
+        capture_contact = contact_callback is not None or self.contact_recorder is not None
         actions = self.vla.sample_actions_batch(
             batch_observation,
             self.use_bf16,
             self.use_compile,
             capture_time=False,
-            sample_compile_fn = self.sample_actions_fn,
+            sample_compile_fn=self.sample_actions_fn,
+            return_contact_geometry=capture_contact,
         )
-        
+        if capture_contact:
+            actions, predictions = actions
+            if contact_callback is not None:
+                contact_callback(observations, predictions)
+            if self.contact_recorder is not None:
+                self.contact_recorder.record(observations, predictions, step=self.global_step)
+
         unnormalized_actions = self._unapply_batched_actions(applied, actions)
         if return_normalized:
             return unnormalized_actions, actions
@@ -608,6 +637,8 @@ def main():
         default=True,
     )
 
+    parser.add_argument("--contact-export-dir", type=Path, help="Save images and per-hand predictions at each model forward")
+
     args = parser.parse_args()
 
     model = LingbotVLAv2Server(
@@ -617,6 +648,7 @@ def main():
         use_bf16=args.use_bf16,
         use_fp32=args.use_fp32,
         use_compile=args.use_compile,
+        contact_export_dir=args.contact_export_dir,
     )
     model_server = WebsocketPolicyServer(model, port=args.port)
     model_server.serve_forever()

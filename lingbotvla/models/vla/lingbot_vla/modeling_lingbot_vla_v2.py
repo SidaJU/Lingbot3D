@@ -1634,7 +1634,8 @@ class FlowMatchingV2(FlowMatchingV1):
         noise=None,
         image_grid_thw=None,
         gaussian_rgb_images=None,
-    ) -> Tensor:
+        return_contact_geometry: bool = False,
+    ) -> Tensor | tuple[Tensor, dict[str, Tensor]]:
         """Do a full Qwen3-VL inference forward and compute the action."""
         bsize = state.shape[0]
         device = state.device
@@ -1673,7 +1674,7 @@ class FlowMatchingV2(FlowMatchingV1):
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
 
-        _, past_key_values, _ = self.qwenvl_with_expert.forward(
+        prefix_outputs, past_key_values, _ = self.qwenvl_with_expert.forward(
             attention_mask=prefix_att_2d_masks,
             position_ids=prefix_position_ids,
             vlm_position_ids=prefix_position_ids,
@@ -1684,6 +1685,14 @@ class FlowMatchingV2(FlowMatchingV1):
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
         )
+
+        contact_geometry = None
+        if return_contact_geometry:
+            if self.contact_geometry_heads is None:
+                raise ValueError("This checkpoint has no contact geometry heads")
+            task_tokens = self._gaussian_3d_task_tokens(prefix_outputs[0])
+            contact_geometry = self.contact_geometry_heads.predict(task_tokens)
+        del prefix_outputs
 
         dt = torch.tensor(-1.0 / self.config.num_steps, dtype=dtype, device=device)
         x_t = noise
@@ -1716,7 +1725,7 @@ class FlowMatchingV2(FlowMatchingV1):
             x_t += dt * v_t
             time += dt
         print(f"Denoise {count} steps")
-        return x_t
+        return (x_t, contact_geometry) if return_contact_geometry else x_t
 
     def predict_velocity(
         self,

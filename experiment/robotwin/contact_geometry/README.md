@@ -81,3 +81,37 @@ Match the data manifest, weights, stage schedule, distributed settings and evalu
 `--data.train_path ./data/training_data/robotwin_lift_pot_clean_contact.txt` to both the baseline and the method. Use the same trailing training overrides in all modes when adapting the run to a different machine. The initial auxiliary loss weights are 0.02 each. `CONTACT_GEOMETRY_SIDECARS` selects an alternative aligned label root. TensorBoard records the loss and valid label counts under `training/contact_geometry/`.
 
 Existing clean episodes 0–4 produced 560 aligned **raw HDF5** frames, with 16 left and 15 right positive contact labels. Each episode also contains 600 fingertip-local SDF queries. The remapping smoke test uses a LeRobot-format Parquet fixture made from raw episode 0. Formal LeRobot alignment needs the corresponding converted dataset. Benchmark results require training and held-out rollout evaluation.
+
+## Visualize the trained contact heads
+
+Use the exported Base4 checkpoint and an episode from the LeRobot dataset.
+
+```bash
+python tools/visualize_base4_contact.py replay \
+  --checkpoint runs/robotwin_base4_contact_10task_15k_s1_5k_s2_10k_v1/checkpoints/global_step_15000/hf_ckpt \
+  --dataset /path/to/data/datasets/robotwin_open_laptop_clean_50 \
+  --episode 0 --output runs/base4_contact_viz
+```
+
+The replay path uses the stored LeRobot RGB and state with the normal policy
+preprocessing and prediction. Episode and frame IDs refer to LeRobot. By default
+the training checkpoint config supplies the contact sidecar and episode map
+roots. Use `--start` and `--stop` for a smaller frame range, with an exclusive
+stop. Use `--episode-map` or `--contact-root` when the files are stored elsewhere.
+An available original HDF5 is checked against the sidecar source hash.
+
+Each output episode contains the three input views, `predictions.jsonl`,
+`curves.png`, `distributions.png`, `image_comparison.png`, and `metrics.json`.
+The model produces one value per hand for each head. The plot shows the contact
+probability for the trained first-contact window and metric distances in
+millimetres. Reference values and errors use the valid-label masks. Event
+accuracy is summarized by Brier score and distance accuracy by MAE and RMSE.
+The distributions label their hand and reference coverage.
+
+For a live RoboTwin rollout, add `--contact-export-dir runs/base4_contact_live`
+to the existing `deploy/lingbot_vla_v2_policy.py` server command. Each policy
+reset starts a new export directory. Each model forward records its observed
+images and predictions. Use `python tools/visualize_base4_contact.py plot
+runs/base4_contact_live/episode_...` to make the same figures from the export.
+Live rollouts contain the predicted values and observations. A reference curve
+requires labels aligned to the same observed trajectory.

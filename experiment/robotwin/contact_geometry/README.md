@@ -247,7 +247,8 @@ Look in the run's `gaussian_debug/` directory for files with the same
 - `_rgb.png`, `_pred.npz`, `_target.npz`, `_metrics.json`: matched input,
   numeric maps in meters, masks, and per-hand valid-pixel counts and MAE.
   The overlay JSON files also contain peak offsets when positive contact
-  supervision is valid.
+  supervision is valid and a localized peak exists. A uniform probability
+  field is marked explicitly and does not receive a peak-offset measurement.
 
 All plots use fixed matching color ranges (probability 0–1, distance 0–100 mm,
 SDF −100–100 mm); the NPZ files retain unclipped values. Prediction overlays

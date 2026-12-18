@@ -73,16 +73,24 @@ def plot_overlays(path, image, arrays, title="Base4 spatial contact field"):
             if column == 1:
                 alpha = np.where(valid, np.clip(value, 0, 1) * .85, 0)
                 record["peak_probability"] = float(value[valid].max()) if valid.any() else None
-                # Use the centroid of equally maximal cells, all defined at grid centers.
+                # A flat field contains no localized maximum. For tied peaks,
+                # select an actual maximal grid cell nearest their centroid.
                 if valid.any() and value[valid].max() > 0:
                     peak_value = float(value[valid].max())
                     cells = np.argwhere(valid & (value == peak_value))
-                    row, col = cells.mean(axis=0) + .5
-                    grid_h, grid_w = value.shape
-                    peak = np.array([col / grid_w, row / grid_h]) * image_scale
-                    record.update({"peak_probability": peak_value, "peak_uv_px": peak.tolist(),
-                                   "peak_cell_count": len(cells)})
-                    if point_valid[hand] and event_valid[hand] and event[hand]:
+                    flat = len(cells) > 1 and len(cells) == valid.sum()
+                    record.update({"peak_probability": peak_value, "peak_uv_px": None,
+                                   "peak_cell_count": len(cells), "flat_probability_field": bool(flat)})
+                    if flat:
+                        axes[hand, column].text(.02, .03, "Uniform field: no localized peak",
+                                                transform=axes[hand, column].transAxes, color="white", fontsize=9,
+                                                bbox=dict(facecolor="#182030", edgecolor="none", alpha=.9))
+                    else:
+                        row, col = cells[np.argmin(((cells - cells.mean(axis=0)) ** 2).sum(axis=1))] + .5
+                        grid_h, grid_w = value.shape
+                        peak = np.array([col / grid_w, row / grid_h]) * image_scale
+                        record["peak_uv_px"] = peak.tolist()
+                    if not flat and point_valid[hand] and event_valid[hand] and event[hand]:
                         offset = peak - points[hand]
                         error = float(np.linalg.norm(offset))
                         record["peak_offset_px"] = error

@@ -1391,6 +1391,87 @@ class FlowMatchingV2(FlowMatchingV1):
                     depth_compare.paste(depth_target_img, (0, 0))
                     depth_compare.paste(depth_pred_img, (depth_target_img.width, 0))
                     depth_compare.save(os.path.join(debug_dir, f"{prefix}_{primary_name}_depth_compare.png"))
+
+                # Save S_geo / S_act allocation debug visualization alongside render & depth debug images.
+                token_pool = getattr(self.gaussian_3d_adapter, "token_pool", None)
+                debug_scores = None if token_pool is None else getattr(token_pool, "_last_debug_scores", None)
+                if debug_scores is not None and primary_name in {v for v, _, _, _ in debug_entries}:
+                    from PIL import ImageDraw
+
+                    geo_map, act_map = debug_scores
+                    geo_np = geo_map.float().cpu().numpy()
+                    act_np = None if act_map is None else act_map.float().cpu().numpy()
+                    if act_np is not None:
+                        logger.warning(
+                            "[SIDA-GAUSSIAN-DEBUG] step=%d S_geo: %s S_act: %s",
+                            current_step, _stats(geo_map), _stats(act_map),
+                        )
+
+                    primary_target = next(t for v, _, t, _ in debug_entries if v == primary_name)
+                    rgb_arr = (
+                        primary_target[0].detach().float().clamp(0.0, 1.0)
+                        .permute(1, 2, 0).mul(255.0).round().byte().cpu().numpy()
+                    )
+                    base_rgb = Image.fromarray(rgb_arr)
+                    w_img, h_img = base_rgb.size
+
+                    def _jet_rgb(arr2d, lo=None, hi=None):
+                        a = arr2d.astype(float)
+                        lo_v = float(a.min()) if lo is None else float(lo)
+                        hi_v = float(a.max()) if hi is None else float(hi)
+                        t = ((a - lo_v) / max(hi_v - lo_v, 1e-6)).clip(0.0, 1.0)
+                        r = (1.5 - abs(4.0 * t - 3.0)).clip(0.0, 1.0)
+                        g = (1.5 - abs(4.0 * t - 2.0)).clip(0.0, 1.0)
+                        b = (1.5 - abs(4.0 * t - 1.0)).clip(0.0, 1.0)
+                        import numpy as _np
+                        rgb = (_np.stack([r, g, b], axis=-1) * 255.0).round().astype(_np.uint8)
+                        return Image.fromarray(rgb).resize((w_img, h_img), Image.BILINEAR)
+
+                    def _signed_rgb(arr2d):
+                        import numpy as _np
+                        a = arr2d.astype(float)
+                        bound = max(float(_np.percentile(_np.abs(a), 99)), 1e-6)
+                        pos = _np.clip(a / bound, 0.0, 1.0)
+                        neg = _np.clip(-a / bound, 0.0, 1.0)
+                        rgb = _np.zeros((*a.shape, 3), dtype=_np.uint8)
+                        rgb[:] = [25, 25, 35]
+                        rgb[:, :, 0] = (25 + 230 * pos).astype(_np.uint8)
+                        rgb[:, :, 1] = (25 + 110 * (pos ** 2)).astype(_np.uint8)
+                        rgb[:, :, 2] = (35 + 220 * neg).astype(_np.uint8)
+                        return Image.fromarray(rgb).resize((w_img, h_img), Image.BILINEAR)
+
+                    rgb_with_pts = base_rgb.copy()
+                    traj_pts = getattr(self.gaussian_3d_adapter, "_last_debug_trajectory", None)
+                    if traj_pts is not None:
+                        draw_pts = ImageDraw.Draw(rgb_with_pts)
+                        for x_pt, y_pt, wt_pt in traj_pts.float().cpu().tolist():
+                            if wt_pt > 0:
+                                px, py = x_pt * w_img, y_pt * h_img
+                                draw_pts.ellipse((px - 4, py - 4, px + 4, py + 4), outline=(255, 255, 0), width=2)
+
+                    geo_panel = _jet_rgb(geo_np, 0.0, max(float(geo_np.max()), 1.0))
+                    if act_np is not None:
+                        act_panel = _signed_rgb(act_np)
+                        act_overlay = Image.blend(rgb_with_pts, act_panel, 0.45)
+                        act_title = f"S_act std={act_np.std():.3f} [{act_np.min():.2f},{act_np.max():.2f}]"
+                    else:
+                        act_panel = Image.new("RGB", (w_img, h_img), (25, 25, 35))
+                        act_overlay = rgb_with_pts
+                        act_title = "S_act (disabled)"
+
+                    head_h = 24
+                    strip = Image.new("RGB", (w_img * 4, h_img + head_h), (20, 20, 20))
+                    draw_hdr = ImageDraw.Draw(strip)
+                    panels = [
+                        (rgb_with_pts, "Target + Contact Anchors"),
+                        (geo_panel, f"S_geo std={geo_np.std():.3f}"),
+                        (act_panel, act_title),
+                        (act_overlay, "S_act Overlay"),
+                    ]
+                    for p_idx, (p_img, p_lbl) in enumerate(panels):
+                        strip.paste(p_img, (p_idx * w_img, head_h))
+                        draw_hdr.text((p_idx * w_img + 6, 5), p_lbl, fill=(255, 255, 255))
+                    strip.save(os.path.join(debug_dir, f"{prefix}_{primary_name}_s_act_compare.png"))
             except Exception as exc:
                 logger.warning("[SIDA-GAUSSIAN-DEBUG] image save failed: %s", exc)
             if is_first_dump:

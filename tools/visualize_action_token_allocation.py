@@ -367,42 +367,45 @@ def main() -> None:
     original_forward = gp.GeometricTokenPool.forward
     capture: dict[str, object] = {}
 
-    def hooked_forward(self, patches, *, state=None, language=None, trajectory_points=None):
-        batch, count, channels = patches.shape
-        side = math.isqrt(count)
-        dense = patches.transpose(1, 2).reshape(batch, channels, side, side)
-        with torch.no_grad():
-            geometry = dense.detach().float()
-            neighbor_mean = F.avg_pool2d(geometry, 3, stride=1, padding=1, count_include_pad=False)
-            contrast = (geometry - neighbor_mean).square().mean(dim=1, keepdim=True)
-            strength = contrast / contrast.mean(dim=(2, 3), keepdim=True).clamp_min(1e-6)
-            geometry_logits = strength.clamp_max(4.0) / 2.0
-            logits = geometry_logits
-        action_logits = None
-        if state is not None and language is not None:
-            dtype = self.patch_key.weight.dtype
-            keys = self.patch_key(F.layer_norm(patches, (channels,)).to(dtype)).tanh()
-            query = (
-                self.state_query(state.to(dtype)) + self.language_query(language.to(dtype))
-            ).tanh()
-            action_logits = (keys * query.unsqueeze(1)).sum(dim=-1) * self.score_scale
-            logits = logits + action_logits.float().reshape(batch, 1, side, side)
+    def hooked_forward(
+        self,
+        patches,
+        *,
+        state=None,
+        language_embeddings=None,
+        language_mask=None,
+        language=None,
+        trajectory_points=None,
+    ):
+        geometry_logits, action_logits, logits = self._compute_scores(
+            patches,
+            state=state,
+            language_embeddings=language_embeddings,
+            language_mask=language_mask,
+            language=language,
+        )
         weights = logits.exp()
+        side = geometry_logits.shape[-1]
         if not capture:
             with torch.no_grad():
+                lang_mean = language
+                if lang_mean is None and language_embeddings is not None:
+                    if language_mask is not None:
+                        m = language_mask.to(torch.bool).unsqueeze(-1)
+                        lang_mean = language_embeddings.float().masked_fill(~m, 0.0).sum(dim=1) / m.sum(dim=1).clamp_min(1)
+                    else:
+                        lang_mean = language_embeddings.float().mean(dim=1)
                 capture.update(
                     weights=weights[0, 0].detach().float().cpu().numpy(),
                     logits=logits[0, 0].detach().float().cpu().numpy(),
                     geometry_logits=geometry_logits[0, 0].detach().float().cpu().numpy(),
                     action_logits=None
                     if action_logits is None
-                    else action_logits[0].detach().float().cpu().numpy().reshape(side, side),
+                    else action_logits[0, 0].detach().float().cpu().numpy().reshape(side, side),
                     state=None if state is None else state[0].detach().float().cpu().numpy(),
-                    language=None
-                    if language is None
-                    else language[0].detach().float().cpu().numpy(),
+                    language=None if lang_mean is None else lang_mean[0].detach().float().cpu().numpy(),
                     patches=patches[0].detach().float().cpu().numpy(),
-                    score_scale=self.score_scale,
+                    score_scale=getattr(self, "score_scale", self.score_dim ** -0.5),
                     pool_denominator=F.adaptive_avg_pool2d(
                         weights, (self.grid, self.grid)
                     )[0, 0]
@@ -412,7 +415,13 @@ def main() -> None:
                     .numpy(),
                 )
         return original_forward(
-            self, patches, state=state, language=language, trajectory_points=trajectory_points,
+            self,
+            patches,
+            state=state,
+            language_embeddings=language_embeddings,
+            language_mask=language_mask,
+            language=language,
+            trajectory_points=trajectory_points,
         )
 
     gp.GeometricTokenPool.forward = hooked_forward
@@ -530,7 +539,7 @@ def main() -> None:
         draw.text((idx * w + 8, 9), label, fill=(255, 255, 255))
     comp.save(out / f"token_allocation_components_{stem}.png")
 
-    # Recompute the internal action components from checkpoint weights.
+    # Recompute the internal action components from checkpoint weights (legacy linear scorer only).
     index_path = ckpt / "model.safetensors.index.json"
     index = json.load(open(index_path, encoding="utf-8"))
     needed = [
@@ -538,6 +547,11 @@ def main() -> None:
         "model.gaussian_3d_adapter.token_pool.state_query.weight",
         "model.gaussian_3d_adapter.token_pool.language_query.weight",
     ]
+    if not all(key in index["weight_map"] for key in needed):
+        print(f"instruction: {meta['instruction']}")
+        print("cross_attn_scorer_captured_directly=True")
+        print(f"output_dir={out}")
+        return
     shards = sorted({index["weight_map"][key] for key in needed})
     tensors: dict[str, torch.Tensor] = {}
     for shard in shards:

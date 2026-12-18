@@ -264,6 +264,10 @@ def _init_gaussian_weights(module: "nn.Module") -> None:
             nn.init.zeros_(module.in_proj_bias)
     if isinstance(getattr(module, "query_tokens", None), nn.Parameter):
         nn.init.normal_(module.query_tokens, mean=0.0, std=0.02)
+    for zero_param_name in ("saliency_gamma", "focus_emb"):
+        param = getattr(module, zero_param_name, None)
+        if isinstance(param, nn.Parameter):
+            nn.init.zeros_(param)
 
 
 def _get_weight_loader(model) -> "VLAWeightLoader":

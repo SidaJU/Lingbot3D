@@ -32,7 +32,8 @@ def main():
         'if [[ ! -f "$WT/runs/base4_spatial_data/completed.json" ]]; then\n'
         '  echo "Spatial replay is still running; see runs/base4_spatial_data/progress.json" >&2\n'
         '  exit 1\n'
-        'fi')
+        'fi\n'
+        '"$MAIN/envs/Lingbot3D/bin/python" "$WT/experiment/robotwin/contact_geometry/spatial_replay/audit.py"')
     path = output / "run_3gpu.sh"
     path.write_text(script)
     print(path)

@@ -171,7 +171,7 @@ under the project shared dataset directory, and the existing trajectory camera
 mappings. They filter to adjust_bottle, click_bell, lift_pot, open_laptop,
 place_shoe, clean and randomized. They never overwrite scalar labels, datasets
 or old checkpoints. See `runs/base4_spatial_data/progress.json` and the replay
-logs for coverage; failed episodes are retried with the alternate verified
+logs for coverage and audit.json for the frame/mask/shape audit; failed episodes are retried with the alternate verified
 asset version and remain masked if unrecoverable.
 
 ```bash

@@ -490,7 +490,7 @@ class FeatureTransform:
             if camera_key in item:
                 batch_dict[camera_key] = item[camera_key]
         for key in ("gaussian_depth_targets", "contact_geometry_targets",
-                    "contact_normal_q127", "contact_normal_cached"):
+                    "contact_normal_q127", "contact_normal_cached", "spatial_contact_targets"):
             if key in item:
                 batch_dict[key] = item[key]
         # [SIDA--]

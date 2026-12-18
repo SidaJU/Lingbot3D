@@ -202,6 +202,7 @@ class MyTrainingArguments(TrainingArguments):
     # These fields are forwarded into LingbotVLAV2Config; keeping them in the
     # training parser makes the YAML switches explicit and argparse-safe.
     enable_gaussian_3d: bool = field(default=False, metadata={"help": "Enable Gaussian 3D supervision."})
+    contact_geometry_spatial: bool = False
     contact_geometry_event_weight: float = 0.0
     contact_geometry_distance_weight: float = 0.0
     contact_geometry_sdf_weight: float = 0.0
@@ -407,6 +408,7 @@ class MyTrainingArguments(TrainingArguments):
 
 @dataclass
 class MyDataArguments(DataArguments):
+    spatial_contact_root: Optional[str] = None
     contact_geometry_root: Optional[str] = None
     contact_normal_root: Optional[str] = None
     source_name: str = field(
@@ -468,9 +470,10 @@ def main():
     if any(contact_weights[:3]):
         from pathlib import Path
 
-        root = args.data.contact_geometry_root
-        if not root or not any(Path(root).glob("*/episode_*.contact.npz")):
-            raise ValueError("Set data.contact_geometry_root to a directory of LeRobot contact sidecars")
+        root = args.data.spatial_contact_root if args.train.contact_geometry_spatial else args.data.contact_geometry_root
+        pattern = "*/episode_*.spatial.npz" if args.train.contact_geometry_spatial else "*/episode_*.contact.npz"
+        if not root or not any(Path(root).glob(pattern)):
+            raise ValueError("Set the corresponding data contact geometry root")
     if use_contact_normals:
         align = args.train.align_params or {}
         views = args.train.gaussian_render_views or [args.train.gaussian_render_view]
@@ -1016,6 +1019,8 @@ def main():
                 micro_batch = {
                     k: v.cuda(non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in micro_batch.items()
                 }
+                if "spatial_contact_targets" in micro_batch:
+                    micro_batch["spatial_contact_targets"] = {key: value.cuda(non_blocking=True) for key, value in micro_batch["spatial_contact_targets"].items()}
                 future_video_effective_fps = micro_batch.pop('future_video_effective_fps', None)
                 depth_forward_time = 0
                 # [SIDA++] Gaussian rendering needs the unnormalized RGB views

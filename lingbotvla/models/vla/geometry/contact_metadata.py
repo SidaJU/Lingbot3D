@@ -67,3 +67,42 @@ class ContactNormalIndex:
             raise IndexError(f"Invalid LeRobot normal frame {episode}/{frame} for {self.root}")
         values = self._episode(episode)
         return (self.empty.copy(), False) if values is None else (values[frame].copy(), True)
+
+class SpatialContactIndex:
+    """Read compact episode geometry and return frame-local field inputs."""
+    def __init__(self, root, repo_id, frame_counts):
+        self.root = Path(root) / Path(repo_id).name
+        self.frame_counts = frame_counts
+
+    @lru_cache(maxsize=8)
+    def _episode(self, episode):
+        path = self.root / f"episode_{episode:06d}.spatial.npz"
+        if not path.is_file():
+            return None
+        with np.load(path, allow_pickle=False) as file:
+            if (file["coordinate"].item() != "lerobot" or file["format"].item() != "base4.spatial.v1"
+                    or file["episode_index"].item() != episode or file["hands"].tolist() != ["left", "right"]):
+                raise ValueError(f"Spatial contact sidecar identity mismatch: {path}")
+            arrays = {key: file[key] for key in file.files}
+        t = self.frame_counts[episode]
+        shapes = {"contact_point_world_m": (t,2,3), "point_valid": (t,2),
+                  "finger_to_world": (t,2,2,4,4), "finger_triangles_m": (2,2,64,3,3),
+                  "triangle_valid": (2,2,64), "contact_event": (t,2),
+                  "event_valid": (t,2), "pre_contact_geometry_valid": (t,2)}
+        if any(arrays[key].shape != shape for key, shape in shapes.items()):
+            raise ValueError(f"Spatial contact sidecar shape mismatch: {path}")
+        return arrays
+
+    def for_frame(self, episode, frame):
+        if not 0 <= episode < len(self.frame_counts) or not 0 <= frame < self.frame_counts[episode]:
+            raise IndexError(f"Invalid spatial contact frame {episode}/{frame}")
+        a = self._episode(episode)
+        if a is None:
+            return {"points": np.zeros((2,3), np.float32), "point_valid": np.zeros(2,bool),
+                    "poses": np.zeros((2,2,4,4),np.float32), "triangles": np.zeros((2,2,64,3,3),np.float32),
+                    "triangle_valid": np.zeros((2,2,64),bool), "event": np.zeros(2,bool),
+                    "event_valid": np.zeros(2,bool), "geometry_valid": np.zeros(2,bool)}
+        return {"points": a["contact_point_world_m"][frame], "point_valid": a["point_valid"][frame],
+                "poses": a["finger_to_world"][frame], "triangles": a["finger_triangles_m"],
+                "triangle_valid": a["triangle_valid"], "event": a["contact_event"][frame],
+                "event_valid": a["event_valid"][frame], "geometry_valid": a["pre_contact_geometry_valid"][frame]}

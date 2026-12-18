@@ -111,7 +111,7 @@ def replay(args):
     instruction = args.instruction or (episode["tasks"][0] if episode["tasks"] else None)
     if not instruction:
         raise ValueError("Pass --instruction for an episode without a recorded task")
-    root = args.contact_root or Path(config["data"]["contact_geometry_root"])
+    root = args.contact_root or Path(config["data"].get("contact_geometry_root") or ROOT / "data/contact_sidecars")
     sidecar = root / dataset.name / f"episode_{args.episode:06d}.contact.npz"
     raw = None
     archived = None
@@ -175,6 +175,10 @@ def plot(directory):
     rows = [json.loads(line) for line in (directory / "predictions.jsonl").read_text().splitlines()]
     if not rows:
         raise ValueError("No contact predictions have been recorded")
+    if all("contact_field" in row for row in rows):
+        from visualize_base4_spatial import plot_recorded_fields
+        plot_recorded_fields(directory, rows)
+        return
     batches = sorted({row["batch_index"] for row in rows})
     for batch in batches:
         group = [row for row in rows if row["batch_index"] == batch]

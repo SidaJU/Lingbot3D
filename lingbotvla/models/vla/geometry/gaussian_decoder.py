@@ -38,6 +38,7 @@ class GaussianParameters:
     # clamped tensor is zero above the cap, so the penalty must read this
     # pre-clamp tensor.
     scales_pre_clamp: Tensor | None = None
+    contact_field: Tensor | None = None
 
 
 def _reset_child_parameters(module: nn.Module) -> None:
@@ -285,6 +286,7 @@ class GaussianParameterDecoder(nn.Module):
         image_fusion_alpha: float = 1.0,
         stop_grad_geometry_for_appearance: bool = True,
         predict_normals: bool = False,
+        predict_contact_field: bool = False,
         scale_max: float = 0.08,
     ) -> None:
         super().__init__()
@@ -315,6 +317,7 @@ class GaussianParameterDecoder(nn.Module):
         )
 
         self.normal_head = nn.Conv2d(128, 3, 1) if predict_normals else None
+        self.contact_field_head = nn.Conv2d(128, 6, 1) if predict_contact_field else None
 
     def reset_parameters(self) -> None:
         """Restore construction-time init (LingBot input projection + official decoder)."""
@@ -436,5 +439,6 @@ class GaussianParameterDecoder(nn.Module):
             depth_map=depth_map.unsqueeze(1),
             normals=normals,
             scales_pre_clamp=scales_pre_clamp,
+            contact_field=self.contact_field_head(shared_features) if self.contact_field_head is not None else None,
         )
 # [SIDA--]

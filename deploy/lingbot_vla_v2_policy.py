@@ -256,7 +256,7 @@ class LingbotVLAv2Server:
         if contact_export_dir is not None:
             from deploy.contact_geometry_export import ContactRecorder
 
-            if self.vla.model.contact_geometry_heads is None:
+            if self.vla.model.contact_geometry_heads is None and not getattr(self.vla.config, "contact_geometry_spatial", False):
                 raise ValueError("Contact export requires a checkpoint with contact geometry heads")
             self.contact_recorder = ContactRecorder(contact_export_dir)
 

@@ -115,3 +115,85 @@ images and predictions. Use `python tools/visualize_base4_contact.py plot
 runs/base4_contact_live/episode_...` to make the same figures from the export.
 Live rollouts contain the predicted values and observations. A reference curve
 requires labels aligned to the same observed trajectory.
+
+## Spatial Base4: five tasks, two configurations
+
+The previous hand-level model remains available with
+`contact_geometry_spatial: false` (the default). Spatial mode adds a six-channel
+head on the shared 256×256 Gaussian decoder features. Each grid point predicts
+left/right first-contact likelihood, nonnegative distance, and signed distance.
+The normal weight stays zero. The three objective weights remain 0.02, and the
+spatial objective enters the total loss independently of the RGB multiplier.
+
+### Spatial labels and their coordinates
+
+Official HDF5 images and camera calibration do not contain rendered metric depth
+(the pointcloud field is empty for the inspected archive). The existing offline
+DA2 maps are monocular predictions. The spatial data therefore stores exact
+replay contact locations, fingertip poses and oriented convex collision
+triangles, aligned by original source hash and LeRobot frame index.
+The loader generates dense labels on demand, without treating predicted depth
+as ground-truth scene depth or storing hundreds of GB of maps:
+
+- Contact: evaluate a 3D Gaussian kernel of 15 mm standard deviation at the
+  tracked first-contact location. Its amplitude is the verified 0.2 s event.
+  Until a Gaussian center lies within 30 mm of that positive location, use the
+  projected contact kernel to bootstrap localization on the same source grid.
+  Positive events outside the camera are masked. Physics-only replay does not
+  establish optical visibility. Track anchored_positive_hands separately to
+  distinguish physically localized supervision from the projected fallback.
+- Geometry: query the exact nearest of the two convex fingertip surfaces at
+  each detached, unprojected Gaussian center, with full-precision metric camera
+  and fingertip geometry. Distance is the absolute nearest signed distance.
+  SDF is negative inside the queried nearest finger collider. Geometry uses
+  the pre-contact valid mask and a 100 mm radius around the tracked point.
+  Far-away queries are masked; this definition deliberately supervises the
+  local contact region. The signed and unsigned outputs share the same closest
+  surface, so an ablation can assess their redundancy.
+- Contact loss balances positive neighborhoods and background. Regressions use
+  10 cm units and 1 cm Smooth L1 transition. All-invalid frames produce zero
+  auxiliary loss; the action training sample remains in the batch.
+- Query centers are detached so target generation cannot move the model
+  geometry to reduce its own supervision. Metric FP32 inputs are preserved
+  through mixed-precision wrapping as int32 bit representations.
+
+`data/contact_spatial_sidecars/<dataset>/episode_XXXXXX.spatial.npz` contains
+compact field data. Training and the visualization command materialize
+256×256×2 maps for each attribute. The amount of valid geometry varies with the
+current Gaussian reconstruction; monitor `contact_geometry/regression_valid`
+and `positive_pixels`, especially in stage 1.
+
+### Generate and inspect
+
+The generalized replay scripts under `spatial_replay/` reuse the installed
+isolated replay workspace in `runs/base4_contact_full`, archived RoboTwin ZIPs
+under the project shared dataset directory, and the existing trajectory camera
+mappings. They filter to adjust_bottle, click_bell, lift_pot, open_laptop,
+place_shoe, clean and randomized. They never overwrite scalar labels, datasets
+or old checkpoints. See `runs/base4_spatial_data/progress.json` and the replay
+logs for coverage; failed episodes are retried with the alternate verified
+asset version and remain masked if unrecoverable.
+
+```bash
+bash experiment/robotwin/contact_geometry/spatial_replay/launch.sh
+python experiment/robotwin/contact_geometry/spatial_replay/progress.py
+python tools/visualize_base4_spatial.py \
+  --dataset data/datasets/robotwin_lift_pot_clean_50 \
+  --episode 36 --frame 82 --contact-plane left \
+  --output runs/base4_spatial_data/lift_pot_example
+```
+
+The contact-plane flag is a diagnostic metric slice through a known contact
+depth, not an observed surface-depth label. For a trained spatial model,
+pass a `--prediction frames/..._contact_field.npz` from the corresponding
+LeRobot frame instead. This produces the exact query-conditioned reference
+maps used in training. Live inference with `--contact-export-dir` records dense
+predictions and decoder depth; the original plotting command now recognizes
+spatial recordings and exports color maps.
+
+Use `prepare_10task_training.py` to derive the new run from the previous 15k
+run, preserving its dataset, initialization, optimization schedule, rendering
+weights, and action expert. The generated launcher waits for the data
+supervisor completion marker before training. Coverage is printed, and any
+unrecovered episodes are kept in the action dataset with spatial supervision
+masked.

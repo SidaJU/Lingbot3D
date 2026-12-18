@@ -277,6 +277,15 @@ class VLADataset(Dataset):
             self.contact_geometry_index = ContactGeometryIndex(contact_root, repo_id, expected_episode_lengths)
             self.feature_transform.feature_to_keep.add("contact_geometry_targets")
 
+        self.spatial_contact_index = None
+        spatial_root = getattr(dataset_config, "spatial_contact_root", None)
+        if spatial_root:
+            from ...models.vla.geometry.contact_metadata import SpatialContactIndex
+            if image_augment:
+                raise ValueError("Spatial contact targets require unaugmented camera images")
+            self.spatial_contact_index = SpatialContactIndex(spatial_root, repo_id, expected_episode_lengths)
+            self.feature_transform.feature_to_keep.add("spatial_contact_targets")
+
         self.contact_normal_index = None
         normal_root = getattr(dataset_config, "contact_normal_root", None)
         if normal_root:
@@ -347,6 +356,15 @@ class VLADataset(Dataset):
             frame_index = int(torch.as_tensor(raw_item["frame_index"]).reshape(-1)[0].item())
             labels = self.contact_geometry_index.for_frame(episode_index, frame_index)
             raw_item["contact_geometry_targets"] = torch.from_numpy(labels)
+        if self.spatial_contact_index is not None:
+            episode = int(torch.as_tensor(raw_item["episode_index"]).reshape(-1)[0].item())
+            frame = int(torch.as_tensor(raw_item["frame_index"]).reshape(-1)[0].item())
+            spatial = self.spatial_contact_index.for_frame(episode, frame)
+            # Preserve metric FP32 bits through FSDP mixed-precision input casting.
+            raw_item["spatial_contact_targets"] = {
+                key: torch.from_numpy(value.copy().view(np.int32) if value.dtype == np.float32 else value.copy())
+                for key, value in spatial.items()
+            }
         if self.contact_normal_index is not None:
             episode = int(torch.as_tensor(raw_item["episode_index"]).reshape(-1)[0].item())
             frame = int(torch.as_tensor(raw_item["frame_index"]).reshape(-1)[0].item())
@@ -373,6 +391,9 @@ class VLADataset(Dataset):
                 np.stack([matrix["cam2world_gl"] for matrix in matrices])
             )
             raw_item["camera_valid_mask"] = torch.ones(len(matrices), dtype=torch.bool)
+            if self.spatial_contact_index is not None:
+                raw_item["spatial_contact_targets"]["intrinsics"] = raw_item["camera_intrinsics"].float().contiguous().view(torch.int32)
+                raw_item["spatial_contact_targets"]["extrinsics"] = raw_item["camera_extrinsics"].float().contiguous().view(torch.int32)
         # [SIDA--]
         # [SIDA++] load offline DA2 depth and align it with the RGB camera order
         if self.depth_metadata_index is not None:

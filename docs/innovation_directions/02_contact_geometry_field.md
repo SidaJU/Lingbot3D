@@ -120,3 +120,8 @@ CPU 回放在每个原始图像帧记录四个指尖的实际世界位姿，并�
 查询场的几何对象是机器人指尖的碰撞网格，逐帧查询点是随锅部件运动的实际接触位置。将距离和 SDF 接到逐 Gaussian 的空间头时，还需按当前相机标定做像素关联和可见性检查。优先在相同训练集拆分上对比基线、接触事件监督、接触事件加距离监督，再单独评估有符号版本对任务成功率的贡献。
 
 **先导验收（2026-12-04）**。已对 clean episode 0–4 生成共 560 帧的原始 HDF5 帧级 sidecar。五个回放均成功，关节状态与原始记录完全一致，新增几何数据后原有接触事件标签逐帧一致。每回合包含 600 个指尖局部 SDF 查询点。服务端目录为 `/home/fansonglin/data_space/xieliang/SidaZhu/outputs/lift_pot_clean_contact_geometry_ep0_4_UKyAVC0z`，`manifest.json` 包含逐回合核验结果。正式 LeRobot 训练集对齐和模型训练结果仍待验证。
+
+
+### 逐高斯空间头（第二版）
+
+旧 15k checkpoint 是整帧左右手辅助头。新版保留原始 3D prefix、Gaussian decoder 主干和动作专家，增加共享 decoder 上的 6 通道逐高斯头，按左右手输出接触概率、距离和 SDF。原始 HDF5 不提供真实场景深度，使用经验证的仿真接触点、指尖刚体位姿与封闭凸碰撞网格组成紧凑 sidecar，在训练中对当前 Gaussian 网格生成空间标签。接触概率采用 3D 邻域核，尚无邻近 Gaussian 时由投影接触区域引导；距离与 SDF 直接查询真实指尖碰撞表面，使用首次接触前和局部空间掩码。法线保持关闭，三项损失权重沿用 0.02。数据生成只针对原 15k 实验的五个任务两种配置，共 2750 个 episode，最终成功率仍需同协议评测。具体数学、数据和启动方式见 [空间接触监督实现](../../experiment/robotwin/contact_geometry/README.md#spatial-base4-five-tasks-two-configurations)。

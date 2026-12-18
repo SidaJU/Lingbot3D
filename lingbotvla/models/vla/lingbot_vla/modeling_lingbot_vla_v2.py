@@ -42,6 +42,7 @@ from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
     FixQwen2RMSNorm,
 )
 from lingbotvla.models.vla.geometry.contact_geometry import ContactGeometryHeads, gaussian_normal_loss
+from lingbotvla.models.vla.geometry.spatial_contact import field_loss, field_predictions, query_centers
 from lingbotvla.models.vla.geometry import (
     DifferentiableGaussianRenderer,
     Gaussian3DPrefixAdapter,
@@ -556,6 +557,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 use_image_fusion=bool(getattr(self.config, "gaussian_use_image_fusion", True)),
                 image_fusion_alpha=float(getattr(self.config, "gaussian_image_fusion_alpha", 1.0)),
                 predict_normals=getattr(self.config, "contact_geometry_normal_weight", 0.0) > 0,
+                predict_contact_field=getattr(self.config, "contact_geometry_spatial", False),
                 stop_grad_geometry_for_appearance=bool(
                     getattr(self.config, "gaussian_stop_grad_geometry_for_appearance", True)
                 ),
@@ -591,7 +593,7 @@ class FlowMatchingV2(FlowMatchingV1):
             ContactGeometryHeads(
                 vlm_hidden_size, **contact_weights,
                 positive_weight=getattr(self.config, "contact_geometry_positive_weight", 1.0),
-            ) if use_contact_heads else None
+            ) if use_contact_heads and not getattr(self.config, "contact_geometry_spatial", False) else None
         )
 
         self.config.align_params = getattr(self.config, "align_params", None) or {}
@@ -1033,6 +1035,7 @@ class FlowMatchingV2(FlowMatchingV1):
         gaussian_depth_targets=None,
         contact_normal_target=None,
         contact_normal_valid=None,
+        spatial_contact_targets=None,
     ):
         weight = float(getattr(self.config, "gaussian_render_loss_weight", 0.0))
         depth_weight = float(getattr(self.config, "gaussian_depth_loss_weight", 0.0))
@@ -1053,6 +1056,7 @@ class FlowMatchingV2(FlowMatchingV1):
         if not self.enable_gaussian_3d or (
             not render_enabled
             and contact_normal_target is None
+            and spatial_contact_targets is None
             and not any(w > 0.0 for w in aux_weights)
         ):
             return zero, {}, zero, zero
@@ -1133,6 +1137,17 @@ class FlowMatchingV2(FlowMatchingV1):
             )
             normal_term = self.config.contact_geometry_normal_weight * normal_loss
             normal_metrics["contact_geometry/normal_loss"] = normal_loss.detach()
+        if self.training and getattr(self.config, "contact_geometry_spatial", False):
+            if spatial_contact_targets is None or primary_name != "camera_top":
+                raise ValueError("Spatial contact supervision requires top-view aligned targets")
+            field_weights = {name: getattr(self.config, f"contact_geometry_{name}_weight") for name in ("event", "distance", "sdf")}
+            field_k = spatial_contact_targets["intrinsics"][:, primary_index]
+            field_e = spatial_contact_targets["extrinsics"][:, primary_index]
+            # Query the same decoder grid/depth with full-precision calibration.
+            field_centers = query_centers(gaussian_params.depth_map, field_k, field_e, target_hw)
+            dense_loss, dense_metrics = field_loss(gaussian_params.contact_field, field_centers, spatial_contact_targets, field_k, field_e, target_hw, field_weights, contact_normal_valid)
+            normal_term = normal_term + dense_loss
+            normal_metrics.update(dense_metrics)
         if not render_enabled:
             return zero, normal_metrics, normal_term, zero
 
@@ -1449,6 +1464,7 @@ class FlowMatchingV2(FlowMatchingV1):
         render_target_images=None,
         gaussian_depth_targets=None,
         contact_geometry_targets=None,
+        spatial_contact_targets=None,
         contact_normal_target=None,
     ) -> Tensor:
         dtype = state.dtype
@@ -1524,7 +1540,8 @@ class FlowMatchingV2(FlowMatchingV1):
             render_target_images=render_target_images,
             gaussian_depth_targets=gaussian_depth_targets,
             contact_normal_target=contact_normal_target,
-            contact_normal_valid=img_masks[:, 0] if contact_normal_target is not None else None,
+            contact_normal_valid=img_masks[:, 0] if contact_normal_target is not None or spatial_contact_targets is not None else None,
+            spatial_contact_targets=spatial_contact_targets,
         )
         align_metrics = dict(gaussian_render_metrics)
         if self.training and self.contact_geometry_heads is not None:
@@ -1533,7 +1550,7 @@ class FlowMatchingV2(FlowMatchingV1):
             )
             loss_contact_geometry = loss_contact_geometry + contact_loss
             align_metrics.update(contact_metrics)
-        if self.training and (self.contact_geometry_heads is not None or contact_normal_target is not None):
+        if self.training and (self.contact_geometry_heads is not None or contact_normal_target is not None or spatial_contact_targets is not None):
             align_metrics["contact_geometry/weighted_loss"] = loss_contact_geometry.detach()
         if self.use_depth_align:
             loss_depth, loss_future_depth, depth_preds, future_depth_preds = self.depth_emb_forward(outputs_embeds, depth_targets, img_masks,future_depth_targets,)
@@ -1688,10 +1705,15 @@ class FlowMatchingV2(FlowMatchingV1):
 
         contact_geometry = None
         if return_contact_geometry:
-            if self.contact_geometry_heads is None:
-                raise ValueError("This checkpoint has no contact geometry heads")
             task_tokens = self._gaussian_3d_task_tokens(prefix_outputs[0])
-            contact_geometry = self.contact_geometry_heads.predict(task_tokens)
+            if getattr(self.config, "contact_geometry_spatial", False):
+                decoded = self.gaussian_decoder(task_tokens)
+                contact_geometry = field_predictions(decoded.contact_field)
+                contact_geometry["query_depth_map_m"] = decoded.depth_map.float()
+            elif self.contact_geometry_heads is not None:
+                contact_geometry = self.contact_geometry_heads.predict(task_tokens)
+            else:
+                raise ValueError("This checkpoint has no contact geometry heads")
         del prefix_outputs
 
         dt = torch.tensor(-1.0 / self.config.num_steps, dtype=dtype, device=device)
@@ -1982,6 +2004,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
         render_target_images=None,
         gaussian_depth_targets=None,
         contact_geometry_targets=None,
+        spatial_contact_targets=None,
         contact_normal_target=None,
         **kwargs
     ) -> tuple[Tensor, dict[str, Tensor]]:
@@ -2025,6 +2048,7 @@ class LingbotVlaV2Policy(PreTrainedModel):
             render_target_images=render_target_images,
             gaussian_depth_targets=gaussian_depth_targets,
             contact_geometry_targets=contact_geometry_targets,
+            spatial_contact_targets=spatial_contact_targets,
             contact_normal_target=contact_normal_target,
         )
 

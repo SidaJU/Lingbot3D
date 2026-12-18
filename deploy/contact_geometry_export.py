@@ -53,6 +53,14 @@ class ContactRecorder:
                             hand: value if math.isfinite(value) else None
                             for hand, value in zip(HANDS, values, strict=True)
                         }
+                map_names = ("contact_probability_map", "distance_map_m", "sdf_map_m")
+                if all(name in predictions for name in map_names):
+                    path = Path("frames") / f"{self.index:06d}_contact_field.npz"
+                    arrays = {name: np.asarray(predictions[name][i], dtype=np.float32) for name in map_names}
+                    if "query_depth_map_m" in predictions:
+                        arrays["query_depth_map_m"] = np.asarray(predictions["query_depth_map_m"][i], dtype=np.float32)
+                    np.savez_compressed(self.directory / path, **arrays)
+                    row["contact_field"] = str(path)
                 for camera, key in CAMERAS.items():
                     if key not in obs:
                         continue

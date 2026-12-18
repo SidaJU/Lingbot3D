@@ -29,7 +29,7 @@ def progress():
         datasets.append(counts)
     out = {"expected":sum(r["expected"] for r in datasets),"available":sum(r["available"] for r in datasets),"datasets":datasets}
     RUN.mkdir(parents=True,exist_ok=True)
-    tmp = RUN/"progress.json.tmp"
+    tmp = RUN/f"progress.{os.getpid()}.json.tmp"
     tmp.write_text(json.dumps(out,indent=2)+"\n")
     tmp.replace(RUN/"progress.json")
     print(f"{out['available']}/{out['expected']} spatial episodes",flush=True)

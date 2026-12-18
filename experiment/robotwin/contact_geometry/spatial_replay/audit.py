@@ -1,6 +1,7 @@
 """Audit spatial replay labels against the ten training datasets and camera mapping."""
 import argparse
 import json
+import os
 from pathlib import Path
 import time
 
@@ -46,7 +47,9 @@ def audit():
                 errors.append({"file":str(path),"error":repr(exc)})
     report.update({"frames":frames,"valid_hand_events":events,"positive_hand_events":positives,
                    "valid_hand_geometry_frames":geometry_frames,"invalid_files":errors})
-    (RUN/"audit.json").write_text(json.dumps(report,indent=2)+"\n")
+    tmp = RUN/f"audit.{os.getpid()}.json.tmp"
+    tmp.write_text(json.dumps(report,indent=2)+"\n")
+    tmp.replace(RUN/"audit.json")
     print(f"Audit: {report['available']} files, {frames} frames, {len(errors)} invalid files, "
           f"{positives} positive hand-events, {geometry_frames} valid hand-geometry frames",flush=True)
     return report

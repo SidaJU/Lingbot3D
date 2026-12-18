@@ -219,6 +219,46 @@ For earlier NPZ exports without the saved projected-contact metadata, the map
 overlay still works. Rerun the reference command to include rings and the
 peak-alignment measurements.
 
+### Spatial field debug during training
+
+The spatial field uses the existing Gaussian RGB/depth debug schedule and the
+same first sample from the rank-zero training batch. With the current 10-task
+launcher, it saves the first three debug samples and every 1,000 optimizer
+steps. `LINGBOT_GAUSSIAN_SAVE_INTERVAL` in the launcher controls the interval
+for all Gaussian and spatial diagnostics together. The spatial launcher
+accepts an environment override (for example `LINGBOT_GAUSSIAN_SAVE_INTERVAL=2000`)
+while keeping the 1,000-step default.
+
+The first-contact window is sparse. If the scheduled sample has no valid
+positive contact pixels, the debug hook also watches ordinary rank-zero
+training batches for up to 100 steps (bounded by the save interval) and
+saves one additional positive example with a `_spatial_positive` prefix
+when available. No replay, extra model forward, or sampler change is needed.
+
+Look in the run's `gaussian_debug/` directory for files with the same
+`stepNNNNNN_idxNNN_camera_top_spatial` prefix as the RGB and depth debug images:
+
+- `_pred.png`: unmasked probability, distance and SDF predictions on the
+  complete Gaussian grid, for both hands.
+- `_target.png`: exact spatial targets used by that forward's loss, with
+  invalid cells blank.
+- `_pred_overlay.png` and `_target_overlay.png`: RGB overlays in the same
+  supervised region and with projected replay contact points.
+- `_rgb.png`, `_pred.npz`, `_target.npz`, `_metrics.json`: matched input,
+  numeric maps in meters, masks, and per-hand valid-pixel counts and MAE.
+  The overlay JSON files also contain peak offsets when positive contact
+  supervision is valid.
+
+All plots use fixed matching color ranges (probability 0–1, distance 0–100 mm,
+SDF −100–100 mm); the NPZ files retain unclipped values. Prediction overlays
+use the target's valid masks for comparison, while the separate prediction
+panel shows the full field. A frame with zero valid geometry pixels has no
+geometry error metric, so its prediction can still be inspected without
+treating unsupervised cells as zero-valued ground truth. Debug snapshots reuse
+the targets from the loss without a second geometry query or extra training
+gradients. Because the debug samples come from the current training batch,
+their values can vary even when the loss decreases.
+
 Use `prepare_10task_training.py` to derive the new run from the previous 15k
 run, preserving its dataset, initialization, optimization schedule, rendering
 weights, and action expert. The generated launcher waits for the data

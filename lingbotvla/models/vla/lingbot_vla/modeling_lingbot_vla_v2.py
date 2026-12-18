@@ -1071,6 +1071,23 @@ class FlowMatchingV2(FlowMatchingV1):
         if render_target_images.ndim != 5:
             raise ValueError(f"render_target_images must be [B,V,C,H,W], got {tuple(render_target_images.shape)}")
 
+        # Use one schedule for RGB, depth and the spatial contact field.
+        debug_enabled = os.environ.get("LINGBOT_GAUSSIAN_DEBUG", "0").lower() in {"1", "true", "yes"}
+        debug_index = int(getattr(self, "_gaussian_debug_index", 0))
+        debug_limit = int(os.environ.get("LINGBOT_GAUSSIAN_DEBUG_LIMIT", "3"))
+        save_interval = int(os.environ.get("LINGBOT_GAUSSIAN_SAVE_INTERVAL", "0"))
+        current_step = int(getattr(self, "_gaussian_debug_train_step", -1))
+        is_first_dump = debug_index < debug_limit
+        is_interval_dump = (
+            save_interval > 0
+            and current_step > 0
+            and current_step % save_interval == 0
+            and getattr(self, "_gaussian_debug_saved_step", -1) != current_step
+        )
+        dump_debug = debug_enabled and os.environ.get("RANK", "0") == "0" and (is_first_dump or is_interval_dump)
+        debug_dir = os.environ.get("LINGBOT_GAUSSIAN_DEBUG_DIR", "./gaussian_debug")
+        prefix = f"step{current_step:06d}_idx{debug_index:03d}" if current_step >= 0 else f"idx{debug_index:03d}"
+
         view_name_to_index = {
             "camera_top": 0,
             "camera_wrist_left": 1,
@@ -1145,9 +1162,50 @@ class FlowMatchingV2(FlowMatchingV1):
             field_e = spatial_contact_targets["extrinsics"][:, primary_index]
             # Query the same decoder grid/depth with full-precision calibration.
             field_centers = query_centers(gaussian_params.depth_map, field_k, field_e, target_hw)
-            dense_loss, dense_metrics = field_loss(gaussian_params.contact_field, field_centers, spatial_contact_targets, field_k, field_e, target_hw, field_weights, contact_normal_valid)
+            # Positive first-contact frames are sparse. After an interval dump,
+            # also watch the next few ordinary training batches for one useful
+            # positive example, without changing the sampler or adding forwards.
+            if dump_debug and current_step >= 0 and (is_interval_dump or debug_index == 0):
+                window = min(100, save_interval) if save_interval > 0 else 100
+                self._spatial_debug_positive_until = current_step + window
+            positive_candidate = (
+                debug_enabled and os.environ.get("RANK", "0") == "0"
+                and 0 <= current_step <= getattr(self, "_spatial_debug_positive_until", -1)
+                and bool((spatial_contact_targets["event"][0]
+                          & spatial_contact_targets["event_valid"][0]).any().item())
+            )
+            field_result = field_loss(
+                gaussian_params.contact_field, field_centers, spatial_contact_targets,
+                field_k, field_e, target_hw, field_weights, contact_normal_valid,
+                return_maps=dump_debug or positive_candidate,
+            )
+            dense_loss, dense_metrics = field_result[:2]
             normal_term = normal_term + dense_loss
             normal_metrics.update(dense_metrics)
+            positive_reference = False
+            if dump_debug or positive_candidate:
+                field_maps = field_result[2]
+                positive_reference = bool((field_maps["event_valid_map"][0]
+                                           & (field_maps["contact_probability_map"][0] >= 0.1)).any().item())
+            if dump_debug or (positive_candidate and positive_reference):
+                try:
+                    from lingbotvla.models.vla.geometry.spatial_debug import save_spatial_field_debug
+
+                    suffix = "spatial" if dump_debug else "spatial_positive"
+                    save_spatial_field_debug(
+                        os.path.join(debug_dir, f"{prefix}_{primary_name}_{suffix}"),
+                        primary_target, gaussian_params.contact_field, field_maps,
+                        spatial_contact_targets, field_k, field_e, target_hw, gaussian_params.depth_map,
+                    )
+                    if positive_reference:
+                        self._spatial_debug_positive_until = -1
+                except Exception as exc:
+                    logger.warning("[SIDA-GAUSSIAN-DEBUG] spatial field save failed: %s", exc)
+                if dump_debug and not render_enabled:
+                    if is_first_dump:
+                        self._gaussian_debug_index = debug_index + 1
+                    if is_interval_dump:
+                        self._gaussian_debug_saved_step = current_step
         if not render_enabled:
             return zero, normal_metrics, normal_term, zero
 
@@ -1306,19 +1364,7 @@ class FlowMatchingV2(FlowMatchingV1):
         metrics["gaussian_render/total_raw"] = (render_loss + depth_term).detach()
 
         # [SIDA++] optional diagnostics for the Gaussian integration stage.
-        debug_enabled = os.environ.get("LINGBOT_GAUSSIAN_DEBUG", "0").lower() in {"1", "true", "yes"}
-        debug_index = int(getattr(self, "_gaussian_debug_index", 0))
-        debug_limit = int(os.environ.get("LINGBOT_GAUSSIAN_DEBUG_LIMIT", "3"))
-        save_interval = int(os.environ.get("LINGBOT_GAUSSIAN_SAVE_INTERVAL", "0"))
-        current_step = int(getattr(self, "_gaussian_debug_train_step", -1))
-        is_first_dump = debug_index < debug_limit
-        is_interval_dump = (
-            save_interval > 0
-            and current_step > 0
-            and current_step % save_interval == 0
-            and getattr(self, "_gaussian_debug_saved_step", -1) != current_step
-        )
-        if debug_enabled and os.environ.get("RANK", "0") == "0" and (is_first_dump or is_interval_dump):
+        if dump_debug:
             def _stats(value):
                 value = value.detach().float()
                 return (
@@ -1351,9 +1397,7 @@ class FlowMatchingV2(FlowMatchingV1):
             try:
                 from PIL import Image
 
-                debug_dir = os.environ.get("LINGBOT_GAUSSIAN_DEBUG_DIR", "./gaussian_debug")
                 os.makedirs(debug_dir, exist_ok=True)
-                prefix = f"step{current_step:06d}_idx{debug_index:03d}" if current_step >= 0 else f"idx{debug_index:03d}"
                 for view_name, rendered, target, _ in debug_entries:
                     images_u8 = {}
                     for image_name, image in (("rendered", rendered), ("target", target)):

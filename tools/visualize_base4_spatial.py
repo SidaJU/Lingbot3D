@@ -7,15 +7,15 @@ import sys
 import numpy as np
 from PIL import Image
 
-from visualize_base4_spatial_overlay import plot_overlays
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+from lingbotvla.utils.spatial_visualization import plot_maps, plot_overlays
 
 
 def references(spatial_file, camera_file, frame, depth, plane_hand=None):
     import torch
-    from lingbotvla.models.vla.geometry.spatial_contact import spatial_targets
+    from lingbotvla.models.vla.geometry.spatial_contact import spatial_targets, project_contact_uv
 
     with np.load(spatial_file, allow_pickle=False) as s, np.load(camera_file, allow_pickle=False) as c:
         if s["coordinate"].item() != "lerobot" or s["hands"].tolist() != ["left", "right"]:
@@ -33,15 +33,9 @@ def references(spatial_file, camera_file, frame, depth, plane_hand=None):
         targets["triangle_valid"] = torch.from_numpy(s["triangle_valid"])[None]
         targets["event_valid"] &= bool(s["point_valid"].any())
     image_h, image_w = metadata["image_sizes"]["camera_top"]
-    # Use the same camera convention and image extent as the supervision grid.
-    camera_points = targets["points"][0] @ e[:3, :3].T + e[:3, 3]
-    projected = camera_points @ k.T
-    contact_uv = projected[:, :2] / projected[:, 2:3].clamp_min(1e-6)
-    contact_uv = contact_uv / contact_uv.new_tensor([image_w, image_h])
-    contact_uv_valid = (targets["point_valid"][0] & (camera_points[:, 2] > 0)
-                        & torch.isfinite(contact_uv).all(dim=1)
-                        & ((contact_uv >= 0) & (contact_uv < 1)).all(dim=1))
-    contact_uv = torch.where(contact_uv_valid[:, None], contact_uv, float("nan"))
+    contact_uv, contact_uv_valid = project_contact_uv(
+        targets["points"], targets["point_valid"], k[None], e[None], (image_h, image_w),
+    )
     if plane_hand is not None:
         hand = ("left", "right").index(plane_hand)
         if not targets["point_valid"][0, hand]:
@@ -65,41 +59,9 @@ def references(spatial_file, camera_file, frame, depth, plane_hand=None):
     return {"contact_probability_map": grid(p), "event_valid_map": grid(pm),
             "distance_map_m": grid(d), "sdf_map_m": grid(sd), "geometry_valid_map": grid(gm),
             "query_depth_map_m": depth.numpy()[None], "anchored_positive_hands": anchor[0].numpy(),
-            "contact_uv_normalized": contact_uv.numpy(), "contact_uv_valid": contact_uv_valid.numpy(),
+            "contact_uv_normalized": contact_uv[0].numpy(), "contact_uv_valid": contact_uv_valid[0].numpy(),
             "contact_event": targets["event"][0].numpy(),
             "contact_event_valid": targets["event_valid"][0].numpy()}
-
-
-def plot_maps(path, image, arrays, title):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    fig, axs = plt.subplots(2, 4, figsize=(15, 7), layout="constrained")
-    for h, hand in enumerate(("Left", "Right")):
-        axs[h,0].imshow(image)
-        axs[h,0].set_title(hand+" RGB")
-        for i, (name, label, cmap, limits) in enumerate((
-            ("contact_probability_map", "Contact", "turbo", (0,1)),
-            ("distance_map_m", "Distance (mm)", "viridis", (0,100)),
-            ("sdf_map_m", "SDF (mm)", "coolwarm", (-100,100)),
-        ), 1):
-            a = arrays[name][h].copy()
-            if name == "contact_probability_map":
-                mask = arrays.get("event_valid_map")
-            else:
-                mask = arrays.get("geometry_valid_map")
-                a *= 1000
-            if mask is not None:
-                a = np.ma.masked_where(~mask[h], a)
-            ax = axs[h,i]
-            ax.imshow(a, cmap=cmap, vmin=limits[0], vmax=limits[1])
-            fig.colorbar(ax.images[-1], ax=ax, shrink=.75)
-            ax.set_title(label)
-        for ax in axs[h]:
-            ax.axis("off")
-    fig.suptitle(title)
-    fig.savefig(path, dpi=140)
-    plt.close(fig)
 
 
 def plot_recorded_fields(directory, rows):

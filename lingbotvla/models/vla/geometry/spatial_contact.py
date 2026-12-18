@@ -11,6 +11,22 @@ def metric_float(value):
     return value.view(torch.float32) if value.dtype == torch.int32 else value.float()
 
 
+@torch.no_grad()
+def project_contact_uv(points, point_valid, intrinsics, extrinsics, target_hw):
+    """Normalized source-image coordinates of the tracked replay contact points."""
+    with torch.autocast(device_type=points.device.type, enabled=False):
+        points = metric_float(points)
+        k, e = metric_float(intrinsics), metric_float(extrinsics)
+        camera_points = points @ e[:, :3, :3].transpose(1, 2) + e[:, None, :3, 3]
+        projected = camera_points @ k.transpose(1, 2)
+        z = camera_points[..., 2]
+        uv = projected[..., :2] / z[..., None].clamp_min(1e-6)
+        uv = uv / uv.new_tensor([target_hw[1], target_hw[0]])
+        valid = (point_valid.bool() & (z > 1e-6) & torch.isfinite(uv).all(dim=-1)
+                 & ((uv >= 0) & (uv < 1)).all(dim=-1))
+        return torch.where(valid[..., None], uv, float("nan")), valid
+
+
 def query_centers(depth, intrinsics, extrinsics, target_hw):
     """Unproject decoder depths with FP32 camera matrices and source-grid centers."""
     with torch.autocast(device_type=depth.device.type, enabled=False):
@@ -131,7 +147,8 @@ def spatial_targets(means, targets, intrinsics, extrinsics, target_hw, grid_hw, 
     return probability, event_mask, distance, sdf, geom_mask, anchored & event & event_valid
 
 
-def field_loss(raw, means, targets, intrinsics, extrinsics, target_hw, weights, image_valid=None):
+def field_loss(raw, means, targets, intrinsics, extrinsics, target_hw, weights, image_valid=None,
+               return_maps=False):
     b, _, h, w = raw.shape
     p, pm, d, s, gm, anchor = spatial_targets(means, targets, intrinsics, extrinsics, target_hw, (h, w), image_valid)
     logits, dp, sp = raw.float().permute(0, 2, 3, 1).reshape(b, h*w, 6).split(2, dim=-1)
@@ -152,6 +169,15 @@ def field_loss(raw, means, targets, intrinsics, extrinsics, target_hw, weights, 
                     "contact_geometry/positive_pixels": positive.sum().detach(),
                     "contact_geometry/anchored_positive_hands": anchor.sum().detach(),
                     "contact_geometry/regression_valid": gm.sum().detach()})
+    if return_maps:
+        # Reuse the exact masked supervision from this training forward.
+        def grid(value):
+            return value.detach().reshape(b, h, w, 2).permute(0, 3, 1, 2)
+
+        maps = {"contact_probability_map": grid(p), "event_valid_map": grid(pm),
+                "distance_map_m": grid(d), "sdf_map_m": grid(s), "geometry_valid_map": grid(gm),
+                "anchored_positive_hands": anchor.detach()}
+        return total, metrics, maps
     return total, metrics
 
 

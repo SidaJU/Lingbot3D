@@ -26,6 +26,8 @@ def main():
     (output / config_name).write_text(yaml.safe_dump(config, sort_keys=False))
     script = (previous / "run_3gpu.sh").read_text()
     script = script.replace(previous.name, output.name).replace(old_config.name, config_name)
+    script = script.replace('export LINGBOT_GAUSSIAN_SAVE_INTERVAL=1000',
+                            'export LINGBOT_GAUSSIAN_SAVE_INTERVAL="${LINGBOT_GAUSSIAN_SAVE_INTERVAL:-1000}"')
     script = script.replace('mkdir -p "$RUN/logs" "$RUN/gaussian_debug"',
         'mkdir -p "$RUN/logs" "$RUN/gaussian_debug"\n'
         '"$MAIN/envs/Lingbot3D/bin/python" "$WT/experiment/robotwin/contact_geometry/spatial_replay/progress.py"\n'

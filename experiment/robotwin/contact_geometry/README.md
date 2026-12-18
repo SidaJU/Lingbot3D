@@ -193,7 +193,31 @@ pass a `--prediction frames/..._contact_field.npz` from the corresponding
 LeRobot frame instead. This produces the exact query-conditioned reference
 maps used in training. Live inference with `--contact-export-dir` records dense
 predictions and decoder depth; the original plotting command now recognizes
-spatial recordings and exports color maps.
+spatial recordings and exports color maps and RGB overlays.
+
+The spatial reference command also writes `reference_rgb.png`,
+`reference_maps.npz`, `reference_maps.png`, `reference_overlay.png`, and
+`reference_overlay.json`. The overlay uses the numeric maps directly on the
+original RGB extent, with invalid geometry and zero contact values transparent.
+The rings show the replay contact points projected with the source camera
+calibration. For a valid positive event the white cross marks the probability
+peak, and the JSON reports its offset from the projected point in RGB pixels
+and decoder grid cells. This checks 2D alignment; depth and visibility require
+separate geometric validation.
+
+Regenerate an overlay from an exported NPZ and its matching RGB without model
+inference or replay:
+
+```bash
+python tools/visualize_base4_spatial_overlay.py \
+  --maps runs/base4_spatial_data/lift_pot_example/reference_maps.npz \
+  --rgb runs/base4_spatial_data/lift_pot_example/reference_rgb.png \
+  --output runs/base4_spatial_data/lift_pot_example/reference_overlay.png
+```
+
+For earlier NPZ exports without the saved projected-contact metadata, the map
+overlay still works. Rerun the reference command to include rings and the
+peak-alignment measurements.
 
 Use `prepare_10task_training.py` to derive the new run from the previous 15k
 run, preserving its dataset, initialization, optimization schedule, rendering

@@ -7,6 +7,8 @@ import sys
 import numpy as np
 from PIL import Image
 
+from visualize_base4_spatial_overlay import plot_overlays
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -31,6 +33,15 @@ def references(spatial_file, camera_file, frame, depth, plane_hand=None):
         targets["triangle_valid"] = torch.from_numpy(s["triangle_valid"])[None]
         targets["event_valid"] &= bool(s["point_valid"].any())
     image_h, image_w = metadata["image_sizes"]["camera_top"]
+    # Use the same camera convention and image extent as the supervision grid.
+    camera_points = targets["points"][0] @ e[:3, :3].T + e[:3, 3]
+    projected = camera_points @ k.T
+    contact_uv = projected[:, :2] / projected[:, 2:3].clamp_min(1e-6)
+    contact_uv = contact_uv / contact_uv.new_tensor([image_w, image_h])
+    contact_uv_valid = (targets["point_valid"][0] & (camera_points[:, 2] > 0)
+                        & torch.isfinite(contact_uv).all(dim=1)
+                        & ((contact_uv >= 0) & (contact_uv < 1)).all(dim=1))
+    contact_uv = torch.where(contact_uv_valid[:, None], contact_uv, float("nan"))
     if plane_hand is not None:
         hand = ("left", "right").index(plane_hand)
         if not targets["point_valid"][0, hand]:
@@ -53,7 +64,10 @@ def references(spatial_file, camera_file, frame, depth, plane_hand=None):
         return x[0].reshape(h,w,2).permute(2,0,1).numpy()
     return {"contact_probability_map": grid(p), "event_valid_map": grid(pm),
             "distance_map_m": grid(d), "sdf_map_m": grid(sd), "geometry_valid_map": grid(gm),
-            "query_depth_map_m": depth.numpy()[None], "anchored_positive_hands": anchor[0].numpy()}
+            "query_depth_map_m": depth.numpy()[None], "anchored_positive_hands": anchor[0].numpy(),
+            "contact_uv_normalized": contact_uv.numpy(), "contact_uv_valid": contact_uv_valid.numpy(),
+            "contact_event": targets["event"][0].numpy(),
+            "contact_event_valid": targets["event_valid"][0].numpy()}
 
 
 def plot_maps(path, image, arrays, title):
@@ -94,7 +108,9 @@ def plot_recorded_fields(directory, rows):
         with np.load(directory / row["contact_field"]) as file:
             arrays = {key:file[key] for key in file.files}
         image = Image.open(directory / row["images"]["top"])
-        plot_maps(directory / f"field_{row['index']:06d}.png", image, arrays, f"Predicted contact field | frame {row['step']}")
+        title = f"Predicted contact field | frame {row['step']}"
+        plot_maps(directory / f"field_{row['index']:06d}.png", image, arrays, title)
+        plot_overlays(directory / f"field_overlay_{row['index']:06d}.png", image, arrays, title)
 
 
 def main():
@@ -122,8 +138,11 @@ def main():
                         args.frame, depth, args.contact_plane)
     args.output.mkdir(parents=True,exist_ok=True)
     np.savez_compressed(args.output/"reference_maps.npz", **arrays)
+    Image.fromarray(image).save(args.output/"reference_rgb.png")
     title = "Replay supervision queried at decoder centers" if args.prediction else "Diagnostic slice at tracked contact depth (not a surface depth map)"
     plot_maps(args.output/"reference_maps.png", image, arrays, title)
+    alignment = plot_overlays(args.output/"reference_overlay.png", image, arrays, title)
+    print(json.dumps(alignment, indent=2))
     print({k:int(v.sum()) for k,v in arrays.items() if k.endswith("valid_map")})
 
 

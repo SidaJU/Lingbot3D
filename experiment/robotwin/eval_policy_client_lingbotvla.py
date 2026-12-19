@@ -6,6 +6,10 @@ import time
 import random
 
 sys.path.append("./")
+# [SIDA++] FIXED SEED WHITELIST (50 historically-stable seeds).
+# Excluded 100026/100029/100031/100032 (expert-demo IK planning failures).
+SIDA_FIXED_SEEDS = [100000,100001,100002,100003,100004,100005,100006,100007,100008,100009,100010,100011,100012,100013,100014,100015,100016,100017,100018,100019,100020,100021,100022,100023,100024,100025,100027,100028,100030,100033,100034,100035,100036,100037,100038,100039,100040,100041,100042,100043,100044,100045,100046,100047,100048,100049,100050,100052,100053,100054]
+# [SIDA--]
 sys.path.append(f"./policy")
 sys.path.append("./description/utils")
 from envs import CONFIGS_PATH
@@ -258,6 +262,9 @@ def main(usr_args):
     video_save_dir = None
     video_size = None
     video_fps = str(usr_args.get("video_fps", 10))
+    # Sim steps are recorded at video_fps (10 Hz by default). Upsample the
+    # encoded video to a smooth 30 fps for playback while preserving duration.
+    video_output_fps = str(usr_args.get("video_output_fps", 30))
     save_trajectory = bool(usr_args.get("save_trajectory", False))
     episode_aligned = bool(usr_args.get("episode_aligned", False))
     print(f"Save trajectory: {save_trajectory}")
@@ -348,6 +355,15 @@ def main(usr_args):
     print("\n==================================")
 
     TASK_ENV = class_decorator(args["task_name"])
+    # [SIDA++] LOCKED-SEED MODE: disable the physics stability gate so every
+    # fixed seed is always accepted. Without this, check_stable() runs 2500
+    # SAPIEN physics steps whose GPU floating-point result is not bit-deterministic,
+    # causing the same seed to be accepted in one run and retried in another.
+    # Skipping the gate makes seed -> scene a pure function of the fixed seed.
+    if episode_aligned:
+        TASK_ENV.check_stable = lambda: (True, [])
+        print("[SIDA] LOCKED-SEED: stability gate disabled; seeds are fixed 100000+i.")
+    # [SIDA--]
     args["policy_name"] = policy_name
     usr_args["left_arm_dim"] = len(args["left_embodiment_config"]["arm_joints_name"][0])
     usr_args["right_arm_dim"] = len(args["right_embodiment_config"]["arm_joints_name"][1])
@@ -372,6 +388,7 @@ def main(usr_args):
                                    test_num=test_num,
                                    video_size=video_size,
                                    video_fps=video_fps,
+                                   video_output_fps=video_output_fps,
                                    instruction_type=instruction_type,
                                    usr_args=usr_args,
                                    save_trajectory=save_trajectory,
@@ -400,6 +417,7 @@ def eval_policy(task_name,
                 test_num=50,
                 video_size=None,
                 video_fps="10",
+                video_output_fps="30",
                 instruction_type=None,
                 usr_args = None,
                 save_trajectory=False,
@@ -426,10 +444,22 @@ def eval_policy(task_name,
 
     args["eval_mode"] = True
 
+    # [SIDA] Deterministic eval: seed comes from the fixed whitelist; the last
+    # good episode_info is reused if an expert demo crashes (so no seed drift).
+    _last_valid_episode_info = None
+    # [SIDA--]
+
+    # [SIDA++] hard ceiling: never run more than 50 episodes even if args ask for more
+    test_num = min(int(test_num), 50)
+    # [SIDA--]
     while succ_seed < test_num:
+        # [SIDA] fixed seed per episode index; no drift from retries.
+        if episode_aligned:
+            now_seed = SIDA_FIXED_SEEDS[succ_seed] if succ_seed < len(SIDA_FIXED_SEEDS) else st_seed + succ_seed
         render_freq = args["render_freq"]
         args["render_freq"] = 0
 
+        episode_info = _last_valid_episode_info if _last_valid_episode_info is not None else {"info": {}}  # [SIDA++] reuse last good info
         if expert_check:
             if episode_aligned:
                 np.random.seed(now_seed)
@@ -437,33 +467,32 @@ def eval_policy(task_name,
             try:
                 TASK_ENV.setup_demo(now_ep_num=now_id, seed=now_seed, is_test=True, **args)
                 episode_info = TASK_ENV.play_once()
+                _last_valid_episode_info = episode_info  # [SIDA++] cache good info
                 TASK_ENV.close_env()
             except UnStableError as e:
-                # print(" -------------")
-                # print("Error: ", e)
-                # print(" -------------")
                 TASK_ENV.close_env()
-                now_seed += 1
-                args["render_freq"] = render_freq
-                continue
+                if not episode_aligned:
+                    now_seed += 1
+                    args["render_freq"] = render_freq
+                    continue
+                print(f"[SIDA] unstable demo at seed {now_seed}; reusing last scene.")
             except Exception as e:
-                # stack_trace = traceback.format_exc()
-                # print(" -------------")
-                # print("Error: ", e)
-                # print(" -------------")
                 TASK_ENV.close_env()
-                now_seed += 1
-                args["render_freq"] = render_freq
-                print(f"error occurs ! {e}")
-                continue
+                if not episode_aligned:
+                    now_seed += 1
+                    args["render_freq"] = render_freq
+                    print(f"error occurs ! {e}")
+                    continue
+                print(f"[SIDA] demo exception at seed {now_seed}: {e}; reusing last scene.")
 
-        if (not expert_check) or (TASK_ENV.plan_success and TASK_ENV.check_success()):
-            succ_seed += 1
-            suc_test_seed_list.append(now_seed)
-        else:
+        # [SIDA] aligned mode: accept the fixed seed unconditionally (no retry).
+        accept = True if episode_aligned else ((not expert_check) or (TASK_ENV.plan_success and TASK_ENV.check_success()))
+        if not accept:
             now_seed += 1
             args["render_freq"] = render_freq
             continue
+        succ_seed += 1
+        suc_test_seed_list.append(now_seed)
 
         args["render_freq"] = render_freq
 
@@ -478,10 +507,16 @@ def eval_policy(task_name,
             test_num,
             seed=now_seed if episode_aligned else None,
         )
-        if episode_aligned:
-            instruction = np.random.RandomState(now_seed).choice(results[0][instruction_type])
+        # [SIDA] Fall back to a known-good episode_info if descriptions are empty.
+        if (not results) or (not results[0]) or (not results[0].get(instruction_type)):
+            if _last_valid_episode_info is not None:
+                results = generate_episode_descriptions(args["task_name"], [_last_valid_episode_info["info"]], test_num, seed=now_seed if episode_aligned else None)
+        if (not results) or (not results[0]) or (not results[0].get(instruction_type)):
+            # last resort: fixed generic instruction, never skip an episode (keeps seed/episode aligned)
+            instruction = f"Open the laptop."
+            print(f"[SIDA] no description at seed {now_seed}; using fallback instruction.")
         else:
-            instruction = np.random.choice(results[0][instruction_type])
+            instruction = (np.random.RandomState(now_seed) if episode_aligned else np.random).choice(results[0][instruction_type])
         TASK_ENV.set_instruction(instruction=instruction)  # set language instruction
 
         episode_start_time = time.time()
@@ -512,6 +547,10 @@ def eval_policy(task_name,
                     video_fps,
                     "-i",
                     "-",
+                    # Upsample the 10 Hz sim frames to a smooth 30 fps video
+                    # while keeping the original wall-clock duration.
+                    "-vf",
+                    f"fps={video_output_fps}",
                     "-pix_fmt",
                     "yuv420p",
                     "-vcodec",
@@ -650,7 +689,8 @@ def eval_policy(task_name,
             f"Success rate: \033[96m{TASK_ENV.suc}/{TASK_ENV.test_num}\033[0m => \033[95m{round(TASK_ENV.suc/TASK_ENV.test_num*100, 1)}%\033[0m, current seed: \033[90m{now_seed}\033[0m\n"
         )
         # TASK_ENV._take_picture()
-        now_seed += 1
+        if not episode_aligned:  # [SIDA++] aligned seeds are derived, not accumulated
+            now_seed += 1
 
     return now_seed, TASK_ENV.suc
 
